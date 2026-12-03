@@ -121,24 +121,66 @@ class RecargaPixFonteTeste(TestCase):
         self.assertEqual(r.status_code, 502)
         self.assertNotIn("buscars", json.dumps(r.data).lower())
 
-    def test_pagar_crlv_sem_saldo_gera_pix_do_que_falta_e_emite(self):
-        crlv = Servico.objects.get(codigo="crlv-rn")  # R$ 50,00; saldo R$ 10,00
-        self.fonte.criar_recarga.return_value = recarga(valor=4000)
+    def test_pagar_crlv_gera_pix_integral_e_emite_apos_credito(self):
+        crlv = Servico.objects.get(codigo="crlv-rn")  # R$ 50,00; saldo R$ 10,00 não reduz o Pix
+        self.fonte.criar_recarga.return_value = recarga(valor=5000)
         self.fonte.solicitar_emissao.return_value = (202, {"consultaId": "cns_1", "status": "PENDENTE"})
         r = self.api.post("/api/pagamentos/pedido/", {"servico": "crlv-rn", "placa": "abc1d23"}, format="json")
         self.assertEqual(r.status_code, 201, r.data)
-        self.assertEqual(r.data["valor_centavos"], crlv.preco_centavos - 1000)
-        self.fonte.consultar_recarga.return_value = recarga("APROVADO", creditado=True, valor=4000)
+        self.assertEqual(r.data["valor_centavos"], crlv.preco_centavos)
+        self.fonte.consultar_recarga.return_value = recarga("APROVADO", creditado=True, valor=5000)
         r = self.consultar(r.data["id"])
         self.assertTrue(r.data["pedido_id"])
         self.assertEqual(Pedido.objects.get().servico, crlv)
-        self.assertEqual(self.saldo(), 500)  # bônus
+        self.assertEqual(self.saldo(), 1500)  # saldo anterior + bônus
+
+    def test_codigo_com_saldo_exige_pix_e_so_consulta_depois_do_credito(self):
+        from . import servicos
+        codigo = Servico.objects.get(codigo="codigo-seguranca")
+        codigo.preco_centavos = 690
+        codigo.meio_pagamento = "FONTE"
+        codigo.save()
+        self.u.saldo_centavos = 1500
+        self.u.save()
+        self.fonte.criar_recarga.return_value = recarga(valor=690)
+        self.fonte.consultar.return_value = (200, {"resultado": {"encontrado": True,
+                                                            "dados": {"codigo_seguranca": "12345678901"}}})
+        r = self.api.post("/api/pagamentos/pedido/", {"servico": codigo.codigo, "placa": "ABC1D23"}, format="json")
+        self.assertEqual(r.status_code, 201, r.data)
+        self.assertEqual(r.data["valor_centavos"], 690)
+        cid = r.data["id"]
+        self.assertFalse(Pedido.objects.exists())
+        self.fonte.consultar.assert_not_called()
+        self.fonte.consultar_recarga.return_value = recarga("APROVADO", creditado=False, valor=690)
+        self.assertEqual(self.consultar(cid).data["status"], "PENDENTE")
+        self.assertFalse(Pedido.objects.exists())
+        self.fonte.consultar_recarga.return_value = recarga("APROVADO", creditado=True, valor=690)
+        resposta = self.consultar(cid)
+        self.assertTrue(resposta.data["pedido_id"])
+        self.assertEqual(Pedido.objects.get().status, "SUCESSO")
+        self.consultar(cid)
+        servicos.verificar_recarga_fonte(cid, forcar=True)
+        self.assertEqual(Pedido.objects.count(), 1)
+        self.assertEqual(self.fonte.consultar.call_count, 1)
+        self.assertEqual(Movimentacao.objects.filter(tipo="DEBITO").count(), 1)
+        self.assertEqual(Movimentacao.objects.filter(tipo="PAGAMENTO").count(), 1)
+        self.assertEqual(self.saldo(), 2000)  # saldo anterior intacto + bônus
+
+    def test_nao_permite_pular_pix_mesmo_com_saldo(self):
+        r = self.api.post("/api/pedidos/", {"servico": "codigo-seguranca", "placa": "ABC1D23"}, format="json")
+        self.assertEqual(r.status_code, 402)
+        self.assertIn("Pix", r.data["detail"])
+        self.assertFalse(Pedido.objects.exists())
+        self.assertFalse(Movimentacao.objects.exists())
+        self.fonte.consultar.assert_not_called()
 
     def test_minimo_do_pix_direto_e_5_reais(self):
         crv = Servico.objects.get(codigo="codigo-seguranca")
         self.u.saldo_centavos = crv.preco_centavos - 50
         self.u.save()
         from . import servicos
+        self.assertEqual(servicos.valor_a_pagar(self.u, crv), crv.preco_centavos)
+        crv.preco_centavos = 300
         self.assertEqual(servicos.valor_a_pagar(self.u, crv), 500)
 
     def _assinar(self, corpo, ts):

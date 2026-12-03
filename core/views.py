@@ -80,6 +80,9 @@ class PedidosView(generics.ListAPIView):
     def post(self, request):
         ser = NovoPedidoSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
+        if servicos.meio_pagamento(ser.validated_data["servico"]) == "FONTE":
+            return Response({"detail": "Gere e pague o Pix deste serviço antes de solicitar a consulta."},
+                            status=status.HTTP_402_PAYMENT_REQUIRED)
         try:
             pedido = servicos.criar_pedido(request.user, ser.validated_data["servico"], ser.validated_data["placa"], dados=ser.validated_data.get("dados"))
         except ValueError as exc:
