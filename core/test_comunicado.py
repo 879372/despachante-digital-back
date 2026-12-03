@@ -8,7 +8,7 @@ from rest_framework.test import APIClient
 
 from .comunicado import ComunicadoVendaSerializer, montar_payload
 from .integracao.carven import ClienteComunicado, ErroComunicado, situacao
-from .models import Cobranca, Movimentacao, Pedido, Servico, Usuario
+from .models import Cobranca, ErroPedido, Movimentacao, Pedido, Servico, Usuario
 from . import servicos
 
 CFG = {"URL": "https://homologacao.carven.com.br/api", "CLIENT_ID": "teste", "CLIENT_SECRET": "segredo",
@@ -45,6 +45,17 @@ class ComunicadoFluxoTeste(TestCase):
 
     def pedir(self, dados=None):
         return self.api.post("/api/pedidos/", {"servico": self.servico.codigo, "placa": "ABC1D23", "dados": dados or formulario()}, format="json")
+
+    def test_comunicado_usa_saldo_e_a_diferenca_vai_sempre_pelo_checkout(self):
+        from core.models import Configuracao
+        Configuracao.objects.update_or_create(pk=1, defaults={"recarga_meio": "FONTE"})
+        self.assertEqual(servicos.meio_pagamento(self.servico), "CHECKOUT")
+        self.assertEqual(servicos.meio_pagamento(), "FONTE")
+        self.assertEqual(servicos.valor_a_pagar(self.usuario, self.servico), 0)  # saldo 100,00 cobre 20,00
+        self.usuario.saldo_centavos = 1500
+        self.assertEqual(servicos.valor_a_pagar(self.usuario, self.servico), 500)
+        self.usuario.saldo_centavos = 1950
+        self.assertEqual(servicos.valor_a_pagar(self.usuario, self.servico), 100)  # mínimo do checkout
 
     def test_fluxo_completo_preserva_pdf_e_remove_segredos(self):
         r = self.pedir()
@@ -92,29 +103,47 @@ class ComunicadoFluxoTeste(TestCase):
         self.assertEqual(self.pedir().status_code, 202)
         p = Pedido.objects.get()
         self.assertTrue(p.envio_incerto)
+        self.assertEqual(p.status, "ERRO")
+        self.assertIn("suporte", p.mensagem)
+        self.assertEqual(p.erros.count(), 1)
         servicos.sincronizar_pedido(p, forcar=True)
         self.assertEqual(self.fonte.inserir.call_count, 1)
         self.assertFalse(Pedido.objects.get().estornado)
 
-    def test_login_temporariamente_indisponivel_nao_marca_insercao_incerta(self):
-        self.fonte.inserir.side_effect = ErroComunicado("Falha no login", rede=True, nao_enviado=True)
-        self.assertEqual(self.pedir().status_code, 202)
+    def test_login_indisponivel_falha_imediatamente_estorna_e_registra_erro(self):
+        self.fonte.inserir.side_effect = ErroComunicado(
+            "Login redirecionado", status_http=503, nao_enviado=True, etapa="login", http_original=302)
+        resposta = self.pedir()
+        self.assertEqual(resposta.status_code, 201)
+        self.assertEqual(resposta.data["status"], "FALHA")
+        self.assertIn("suporte", resposta.data["mensagem"])
+        self.assertNotIn("erros", resposta.data)
         p = Pedido.objects.get()
         self.assertFalse(p.envio_incerto)
-        self.assertFalse(p.estornado)
-        servicos.sincronizar_pedido(p, forcar=True)
-        self.assertEqual(self.fonte.inserir.call_count, 2)
-
-    def test_login_falha_repetida_estorna_sem_cadastro_externo(self):
-        self.fonte.inserir.side_effect = ErroComunicado("Falha no login", rede=True, nao_enviado=True)
-        self.pedir()
-        for _ in range(servicos.MAX_TENTATIVAS_ENVIO):
-            servicos.sincronizar_pedido(Pedido.objects.get(), forcar=True)
-        p = Pedido.objects.get()
-        self.assertEqual(p.status, "FALHA")
         self.assertTrue(p.estornado)
         self.assertNotIn("crv_codigo_seguranca", p.dados_entrada)
-        self.fonte.transmitir.assert_not_called()
+        servicos.sincronizar_pedido(p, forcar=True)
+        self.assertEqual(self.fonte.inserir.call_count, 1)
+        self.assertEqual(Movimentacao.objects.filter(tipo="ESTORNO").count(), 1)
+        erro = p.erros.get()
+        self.assertEqual(erro.etapa, "login")
+        self.assertEqual(erro.status_http, 302)
+        self.assertIn("WAF", erro.motivo)
+        self.usuario.refresh_from_db()
+        self.assertEqual(self.usuario.saldo_centavos, 10000)
+
+    def test_logs_restritos_a_equipe_e_sem_segredos(self):
+        self.fonte.inserir.side_effect = ErroComunicado("segredo-token-123", status_http=422)
+        self.pedir()
+        self.assertEqual(self.api.get("/api/admin/pedidos/").status_code, 403)
+        self.usuario.is_staff = True
+        self.usuario.save()
+        resposta = self.api.get("/api/admin/pedidos/")
+        self.assertEqual(resposta.status_code, 200)
+        erro = resposta.data["results"][0]["erros"][0]
+        self.assertEqual(erro["status_http"], 422)
+        self.assertNotIn("segredo-token-123", str(resposta.data))
+        self.assertNotIn("crv_codigo_seguranca", str(resposta.data))
 
     def test_timeout_transmissao_reconsulta_antes_de_reenviar(self):
         self.fonte.transmitir.side_effect = ErroComunicado("timeout", rede=True)
@@ -136,8 +165,41 @@ class ComunicadoFluxoTeste(TestCase):
 
     def test_pdf_indisponivel_mantem_processamento(self):
         self.fonte.comprovante.side_effect = ErroComunicado("PDF indisponível", status_http=404)
-        self.assertEqual(self.pedir().data["status"], "PROCESSANDO")
+        self.assertEqual(self.pedir().data["status"], "ERRO")
         self.assertFalse(Pedido.objects.get().estornado)
+
+    def test_erro_consulta_e_comprovante_recuperam_sem_nova_insercao(self):
+        self.fonte.detalhes.side_effect = ErroComunicado("indisponível", status_http=503)
+        self.assertEqual(self.pedir().data["status"], "ERRO")
+        p = Pedido.objects.get()
+        self.assertFalse(p.estornado)
+        self.fonte.detalhes.side_effect = None
+        self.fonte.detalhes.return_value = {"situacao": {"codigo": 2}}
+        self.fonte.comprovante.side_effect = ErroComunicado("indisponível", status_http=503)
+        servicos.sincronizar_pedido(p, forcar=True)
+        p.refresh_from_db()
+        self.assertEqual(p.status, "ERRO")
+        self.assertFalse(p.estornado)
+        self.fonte.comprovante.side_effect = None
+        servicos.sincronizar_pedido(p, forcar=True)
+        p.refresh_from_db()
+        self.assertEqual(p.status, "SUCESSO")
+        self.assertEqual(p.erros.count(), 2)
+        self.assertEqual(self.fonte.inserir.call_count, 1)
+        self.assertEqual(self.fonte.transmitir.call_count, 1)
+
+    def test_login_falhou_no_site_marca_reembolso_sem_creditar_carteira(self):
+        self.fonte.inserir.side_effect = ErroComunicado("login", status_http=503, nao_enviado=True)
+        dados = ComunicadoVendaSerializer(data=formulario())
+        dados.is_valid(raise_exception=True)
+        c = Cobranca.objects.create(tipo="PUBLICO", servico=self.servico, placa="ABC1D23",
+                                   valor_centavos=2000, dados_entrada=dados.validated_data, token_acesso="link-teste")
+        p = servicos._criar_pedido_publico(c)
+        self.assertEqual(p.status, "FALHA")
+        self.assertTrue(p.reembolso_pendente)
+        self.assertFalse(p.estornado)
+        self.assertEqual(p.erros.count(), 1)
+        self.assertFalse(Movimentacao.objects.exists())
 
     def test_catalogo_indica_formulario(self):
         for rota in ("/api/servicos/", "/api/publico/servicos/"):

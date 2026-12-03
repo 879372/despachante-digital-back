@@ -14,7 +14,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from .integracao.cliente import ClienteFonte, ErroFonte, higienizar
-from .models import Cobranca, Movimentacao, Pedido, Usuario
+from .models import Cobranca, Configuracao, ErroPedido, Movimentacao, Pedido, Servico, Usuario
 
 log = logging.getLogger("core.pedidos")
 
@@ -100,6 +100,23 @@ def criar_pedido(usuario, servico, placa, cliente=None, dados=None):
     return pedido
 
 
+MENSAGEM_ERRO_PEDIDO = "Não foi possível concluir a solicitação. Entre em contato com o suporte ou tente novamente mais tarde."
+
+
+def _registrar_erro_pedido(pedido, erro, etapa):
+    # Somente metadados controlados: nunca persistir respostas, URLs, tokens ou formulários.
+    http = getattr(erro, "http_original", None) or erro.status_http
+    if http and 300 <= http < 400:
+        motivo = "API retornou redirecionamento em vez da resposta esperada. Verifique URL e WAF."
+    elif erro.rede:
+        motivo = "Falha de conexão ou resposta inválida da integração."
+    else:
+        motivo = "Integração recusou a operação ou retornou resposta inválida."
+    ErroPedido.objects.create(pedido=pedido, etapa=getattr(erro, "etapa", "") or etapa,
+                             status_http=http, motivo=motivo)
+    log.error("Pedido %s: etapa=%s HTTP=%s %s", pedido.pk, getattr(erro, "etapa", "") or etapa, http, motivo)
+
+
 def enviar_pedido(pedido, cliente=None):
     """Envia (ou reenvia, com a mesma chave de idempotência) para a fonte."""
     if pedido.servico.fonte == pedido.servico.Fonte.COMUNICADO:
@@ -113,9 +130,10 @@ def enviar_pedido(pedido, cliente=None):
         else:
             codigo, dados = cliente.consultar(servico.sku_fonte, pedido.placa, pedido.chave_idempotencia)
     except ErroFonte as erro:
+        _registrar_erro_pedido(pedido, erro, "envio")
         pedido.refresh_from_db()
         if erro.temporario and pedido.tentativas_envio < MAX_TENTATIVAS_ENVIO:
-            Pedido.objects.filter(pk=pedido.pk).update(mensagem="Aguardando processamento. Tentaremos novamente.")
+            Pedido.objects.filter(pk=pedido.pk).update(status=Pedido.Status.ERRO, mensagem=MENSAGEM_ERRO_PEDIDO)
             return
         _finalizar_com_falha(pedido.pk, erro.mensagem_publica, cobrado=erro.cobrado)
         return
@@ -262,8 +280,8 @@ def sincronizar_pedido(pedido, cliente=None, forcar=False):
     try:
         _, dados = cliente.status(pedido.protocolo_fonte)
     except ErroFonte as erro:
-        log.warning("Pedido %s: falha ao consultar status: %s", pedido.pk, erro.interno)
-        Pedido.objects.filter(pk=pedido.pk).update(ultima_verificacao=timezone.now())
+        _registrar_erro_pedido(pedido, erro, "consulta")
+        Pedido.objects.filter(pk=pedido.pk).update(ultima_verificacao=timezone.now(), status=Pedido.Status.ERRO, mensagem=MENSAGEM_ERRO_PEDIDO)
         pedido.refresh_from_db()
         return pedido
     return aplicar_retorno(pedido.pk, dados)
@@ -278,39 +296,171 @@ def sincronizar_abertos(cliente=None, limite=200):
     return total
 
 
-# --- Pagamento online (checkout) -------------------------------------------
+# --- Pagamento online -------------------------------------------------------
+#
+# Dois meios. Padrão em Gestão → Resumo (Configuracao.recarga_meio); cada serviço pode
+# ter o seu em Gestão → Serviços (Servico.meio_pagamento).
+# - CHECKOUT: link da InfinitePay (Pix ou cartão), o dinheiro cai na conta do despachante.
+# - FONTE: Pix gerado direto na carteira pré-paga da fonte (vira crédito de consulta).
+# Recarga de saldo e pagamento de CRLV/código de segurança seguem o meio escolhido.
+# O comunicado de venda é atendido por outra API: usa o saldo interno do cliente, mas o que faltar
+# é sempre pago pelo checkout (nunca pelo Pix da fonte, que vira crédito só das consultas).
+
+MINIMO_CENTAVOS = {Cobranca.Meio.CHECKOUT: 100, Cobranca.Meio.FONTE: 500}
+
+
+def exige_checkout(servico):
+    """Serviços cuja diferença de saldo é sempre paga pelo checkout, qualquer que seja o meio de recarga."""
+    return servico.fonte == Servico.Fonte.COMUNICADO
+
+
+def meio_pagamento(servico=None):
+    """Meio do pagamento: o do serviço (se escolhido na Gestão → Serviços) ou o padrão da Gestão."""
+    if servico is not None:
+        if exige_checkout(servico):
+            return Cobranca.Meio.CHECKOUT
+        if servico.meio_pagamento:
+            return servico.meio_pagamento
+    return Configuracao.atual().recarga_meio
+
+
+def meio_disponivel(meio):
+    from .integracao import infinitepay
+
+    if meio == Cobranca.Meio.FONTE:
+        return bool(settings.FONTE_DADOS["CHAVE"])
+    return infinitepay.configurado()
+
 
 def valor_a_pagar(usuario, servico):
-    """Quanto falta para pagar o serviço. Respeita o mínimo do checkout (R$ 1,00)."""
-    from .integracao.infinitepay import MINIMO_CENTAVOS
-
+    """Quanto falta para pagar o serviço, respeitando o mínimo do meio de pagamento."""
+    meio = meio_pagamento(servico)
     falta = servico.preco_centavos - usuario.saldo_centavos
-    return 0 if falta <= 0 else max(falta, MINIMO_CENTAVOS)
+    return 0 if falta <= 0 else max(falta, MINIMO_CENTAVOS[meio])
 
 
 def iniciar_checkout_pedido(usuario, servico, placa, dados=None):
-    from .models import Cobranca
-
     placa = normalizar_placa(placa)
     usuario = Usuario.objects.get(pk=usuario.pk)
     valor = valor_a_pagar(usuario, servico)
     if valor == 0:
         raise ValueError("Você já tem saldo suficiente para esta consulta.")
     cobranca = Cobranca.objects.create(usuario=usuario, tipo=Cobranca.Tipo.PEDIDO, valor_centavos=valor,
-                                       servico=servico, placa=placa, dados_entrada=dados)
+                                       servico=servico, placa=placa, dados_entrada=dados,
+                                       meio=meio_pagamento(servico))
     descricao = f"{servico.nome} - placa {placa}" if valor >= servico.preco_centavos else f"{servico.nome} - placa {placa} (complemento)"
-    return _gerar_link(cobranca, descricao)
+    return _gerar_cobranca(cobranca, descricao)
 
 
 def iniciar_checkout_recarga(usuario, valor_centavos):
-    from .models import Cobranca
-
     if valor_centavos < 1000:
         raise ValueError("Valor mínimo de recarga: R$ 10,00.")
     if valor_centavos > 500000:
         raise ValueError("Valor máximo por recarga: R$ 5.000,00.")
-    cobranca = Cobranca.objects.create(usuario=usuario, tipo=Cobranca.Tipo.RECARGA, valor_centavos=valor_centavos)
-    return _gerar_link(cobranca, "Recarga de saldo")
+    cobranca = Cobranca.objects.create(usuario=usuario, tipo=Cobranca.Tipo.RECARGA, valor_centavos=valor_centavos,
+                                       meio=meio_pagamento())
+    return _gerar_cobranca(cobranca, "Recarga de saldo")
+
+
+def _gerar_cobranca(cobranca, descricao):
+    if cobranca.meio == Cobranca.Meio.FONTE:
+        return _gerar_pix_fonte(cobranca)
+    return _gerar_link(cobranca, descricao)
+
+
+# --- Pix direto na carteira da fonte --------------------------------------------
+
+def _data_iso(valor):
+    from django.utils.dateparse import parse_datetime
+
+    try:
+        return parse_datetime(str(valor)) if valor else None
+    except ValueError:
+        return None
+
+
+def _gerar_pix_fonte(cobranca, cliente=None):
+    from .integracao.infinitepay import ErroCheckout
+
+    cliente = cliente or ClienteFonte()
+    try:
+        dados = cliente.criar_recarga(cobranca.valor_centavos, f"rec-{cobranca.id.hex}")
+    except ErroFonte as erro:
+        if erro.codigo == "NAO_PRE_PAGO" or erro.status_http in (401, 403):
+            log.error("Recarga Pix na fonte indisponível (%s %s). Confira a chave/conta pré-paga.", erro.status_http, erro.codigo)
+        Cobranca.objects.filter(pk=cobranca.pk).update(status=Cobranca.Status.CANCELADA, mensagem="Falha ao gerar o Pix.")
+        if erro.status_http == 429:
+            raise ErroCheckout("Muitos Pix gerados em pouco tempo. Tente de novo em alguns minutos.") from erro
+        raise ErroCheckout("Não foi possível gerar o Pix agora. Tente novamente.") from erro
+    if not isinstance(dados, dict) or not dados.get("id") or not dados.get("pixCopiaECola"):
+        log.error("Recarga Pix: resposta sem id/código: %s", str(dados)[:200])
+        Cobranca.objects.filter(pk=cobranca.pk).update(status=Cobranca.Status.CANCELADA, mensagem="Falha ao gerar o Pix.")
+        raise ErroCheckout("Não foi possível gerar o Pix agora. Tente novamente.")
+    cobranca.id_externo = str(dados["id"])[:64]
+    cobranca.pix_copia_cola = str(dados["pixCopiaECola"])
+    cobranca.pix_qr_base64 = str(dados.get("pixQrBase64") or "")
+    cobranca.expira_em = _data_iso(dados.get("expiraEm"))
+    cobranca.capture_method = "pix"
+    cobranca.save(update_fields=["id_externo", "pix_copia_cola", "pix_qr_base64", "expira_em", "capture_method"])
+    if str(dados.get("status") or "").upper() != "PENDENTE":
+        _aplicar_recarga_fonte(cobranca.pk, dados)
+    return Cobranca.objects.get(pk=cobranca.pk)
+
+
+def verificar_recarga_fonte(cobranca_id, cliente=None, forcar=False, levantar_erro=False):
+    """Confere a cobrança Pix na fonte (a verdade vem sempre do GET) e processa. Idempotente.
+    Sem `forcar`, só consulta cobranças pendentes e no máximo a cada 4 segundos."""
+    c = Cobranca.objects.get(pk=cobranca_id)
+    if c.meio != Cobranca.Meio.FONTE or not c.id_externo:
+        return c
+    agora = timezone.now()
+    if not forcar:
+        if c.status != Cobranca.Status.PENDENTE:
+            _emitir_pedido_pago(c.pk)
+            return Cobranca.objects.get(pk=c.pk)
+        if c.verificado_em and agora - c.verificado_em < timedelta(seconds=4):
+            return c
+    Cobranca.objects.filter(pk=c.pk).update(verificado_em=agora)
+    try:
+        dados = (cliente or ClienteFonte()).consultar_recarga(c.id_externo)
+    except ErroFonte:
+        if levantar_erro:
+            raise
+        return Cobranca.objects.get(pk=c.pk)
+    _aplicar_recarga_fonte(c.pk, dados)
+    _emitir_pedido_pago(c.pk)
+    return Cobranca.objects.get(pk=c.pk)
+
+
+def _aplicar_recarga_fonte(cobranca_id, dados):
+    situacao = str((dados or {}).get("status") or "").upper()
+    if situacao == "APROVADO" and dados.get("creditado") is True:
+        valor = int(dados.get("valorCentavos") or 0)
+        _registrar_pagamento(cobranca_id, {"amount": valor, "paid_amount": valor, "capture_method": "pix"})
+        Cobranca.objects.filter(pk=cobranca_id).update(pix_copia_cola="", pix_qr_base64="")
+    elif situacao in ("EXPIRADO", "CANCELADO", "RECUSADO"):
+        Cobranca.objects.filter(pk=cobranca_id, status=Cobranca.Status.PENDENTE).update(
+            status=Cobranca.Status.CANCELADA, pix_copia_cola="", pix_qr_base64="",
+            mensagem="O Pix venceu sem pagamento. Gere um novo." if situacao != "RECUSADO" else "O Pix foi recusado. Gere um novo.",
+        )
+    elif situacao == "ESTORNADO":
+        _estornar_recarga_fonte(cobranca_id)
+
+
+def _estornar_recarga_fonte(cobranca_id):
+    """O pagamento foi devolvido depois de aprovado: o crédito sai do saldo do cliente."""
+    with transaction.atomic():
+        c = Cobranca.objects.select_for_update().get(pk=cobranca_id)
+        if c.status == Cobranca.Status.ESTORNADA:
+            return
+        if c.status == Cobranca.Status.PAGA and c.usuario_id:
+            u = Usuario.objects.select_for_update().get(pk=c.usuario_id)
+            _movimentar(u, Movimentacao.Tipo.AJUSTE, -c.valor_centavos, "Pix devolvido pelo banco")
+            log.warning("Cobrança %s estornada na fonte; saldo do cliente %s agora %s", c.pk, u.pk, u.saldo_centavos)
+        c.status = Cobranca.Status.ESTORNADA
+        c.pix_copia_cola = c.pix_qr_base64 = ""
+        c.mensagem = "Pagamento devolvido pelo banco."
+        c.save(update_fields=["status", "pix_copia_cola", "pix_qr_base64", "mensagem"])
 
 
 def _gerar_link(cobranca, descricao):
@@ -333,9 +483,13 @@ def confirmar_cobranca(cobranca_id, transaction_nsu="", slug="", levantar_erro=F
     """Confirma no provedor (nunca confiamos só no aviso) e processa. Idempotente.
     levantar_erro=True: repassa falhas de comunicação (o webhook usa para pedir reenvio)."""
     from .integracao import infinitepay
-    from .models import Cobranca
 
     cobranca = Cobranca.objects.select_related("usuario", "servico").get(pk=cobranca_id)
+    if cobranca.meio == Cobranca.Meio.FONTE:
+        try:
+            return verificar_recarga_fonte(cobranca.pk, levantar_erro=levantar_erro)
+        except ErroFonte as exc:
+            raise infinitepay.ErroCheckout("Não foi possível confirmar o pagamento agora.") from exc
     if cobranca.status == Cobranca.Status.PAGA:
         _emitir_pedido_pago(cobranca.pk)
         return Cobranca.objects.get(pk=cobranca.pk)
@@ -432,10 +586,14 @@ def sincronizar_cobrancas(limite=100):
     """Contingência: reconfere cobranças pendentes que já têm slug e transaction_nsu."""
     from .models import Cobranca
 
-    pendentes = Cobranca.objects.filter(status=Cobranca.Status.PENDENTE).exclude(slug="").exclude(transaction_nsu="")
+    pendentes = Cobranca.objects.filter(status=Cobranca.Status.PENDENTE, meio=Cobranca.Meio.CHECKOUT).exclude(slug="").exclude(transaction_nsu="")
     total = 0
     for c in pendentes[:limite]:
         confirmar_cobranca(c.pk)
+        total += 1
+    pix = Cobranca.objects.filter(status=Cobranca.Status.PENDENTE, meio=Cobranca.Meio.FONTE).exclude(id_externo="")
+    for c in pix[:limite]:
+        verificar_recarga_fonte(c.pk, forcar=True)
         total += 1
     return total
 
@@ -525,6 +683,7 @@ def _enviar_comunicado(pedido, cliente=None):
     if pedido.enviado:
         return _verificar_comunicado(pedido.pk, cli)
     Pedido.objects.filter(pk=pedido.pk).update(tentativas_envio=pedido.tentativas_envio + 1)
+    etapa = "inserção"
     try:
         if not pedido.protocolo_fonte:
             if not pedido.dados_entrada:
@@ -539,26 +698,28 @@ def _enviar_comunicado(pedido, cliente=None):
                     mensagem="Comunicação registrada e aguardando liberação do órgão.")
                 return
             pedido.protocolo_fonte = protocolo
+        etapa = "transmissão"
         cli.transmitir(pedido.protocolo_fonte)
     except ErroComunicado as erro:
+        _registrar_erro_pedido(pedido, erro, etapa)
         pedido.refresh_from_db()
         if erro.temporario and not pedido.protocolo_fonte and not erro.nao_enviado:
             # A API não documenta chave de idempotência nem consulta por placa.
             # Um timeout/5xx pode ocorrer depois de a inserção ter sido aceita.
             Pedido.objects.filter(pk=pedido.pk).update(
-                envio_incerto=True, status=Pedido.Status.PROCESSANDO,
+                envio_incerto=True, status=Pedido.Status.ERRO,
                 ultima_verificacao=timezone.now(),
-                mensagem="Envio sem confirmação. Nossa equipe precisa conferir o registro antes de tentar novamente.")
+                mensagem="Não foi possível confirmar o envio. Entre em contato com o suporte para conferir o registro antes de tentar novamente.")
+            return
+        if erro.nao_enviado and not pedido.protocolo_fonte:
+            _finalizar_com_falha(pedido.pk, MENSAGEM_ERRO_PEDIDO)
             return
         if erro.temporario:
-            if erro.nao_enviado and not pedido.protocolo_fonte and pedido.tentativas_envio >= MAX_TENTATIVAS_ENVIO:
-                _finalizar_com_falha(pedido.pk, "Não foi possível conectar ao serviço de comunicação de venda.")
-                return
             Pedido.objects.filter(pk=pedido.pk).update(
-                ultima_verificacao=timezone.now(), mensagem="Aguardando processamento. Tentaremos novamente.")
+                status=Pedido.Status.ERRO, ultima_verificacao=timezone.now(), mensagem=MENSAGEM_ERRO_PEDIDO)
             return
         Pedido.objects.filter(pk=pedido.pk).update(dados_entrada=sem_segredos(pedido.dados_entrada))
-        _finalizar_com_falha(pedido.pk, erro.mensagem_publica)
+        _finalizar_com_falha(pedido.pk, MENSAGEM_ERRO_PEDIDO)
         return
 
     pedido.refresh_from_db()
@@ -595,8 +756,8 @@ def _verificar_comunicado(pedido_id, cli, transmitir_se_cadastrada=False):
     try:
         dados = cli.detalhes(pedido.protocolo_fonte)
     except carven.ErroComunicado as erro:
-        log.warning("Comunicado %s: falha ao consultar situação: %s", pedido.pk, erro.interno)
-        Pedido.objects.filter(pk=pedido.pk).update(ultima_verificacao=timezone.now())
+        _registrar_erro_pedido(pedido, erro, "consulta")
+        Pedido.objects.filter(pk=pedido.pk).update(ultima_verificacao=timezone.now(), status=Pedido.Status.ERRO, mensagem=MENSAGEM_ERRO_PEDIDO)
         pedido.refresh_from_db()
         return pedido
 
@@ -626,9 +787,9 @@ def _concluir_comunicado(pedido, cli, codigo):
     try:
         pdf = cli.comprovante(pedido.protocolo_fonte)
     except carven.ErroComunicado as erro:
-        log.warning("Comunicado %s: comprovante indisponível: %s", pedido.pk, erro.interno)
+        _registrar_erro_pedido(pedido, erro, "comprovante")
         Pedido.objects.filter(pk=pedido.pk).update(
-            ultima_verificacao=timezone.now(), mensagem="Venda comunicada. Gerando o comprovante.")
+            ultima_verificacao=timezone.now(), status=Pedido.Status.ERRO, mensagem="Venda comunicada, mas não foi possível obter o comprovante. Entre em contato com o suporte ou tente novamente mais tarde.")
         pedido.refresh_from_db()
         return pedido
     with transaction.atomic():

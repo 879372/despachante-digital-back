@@ -68,17 +68,36 @@ class UsuarioAdminSerializer(serializers.ModelSerializer):
 class ServicoSerializer(serializers.ModelSerializer):
     """Público: sem nenhum dado interno da integração."""
 
+    pagamento = serializers.SerializerMethodField()
+
     class Meta:
         model = Servico
-        fields = ["id", "codigo", "nome", "descricao", "preco_centavos", "assincrono", "formulario"]
+        fields = ["id", "codigo", "nome", "descricao", "preco_centavos", "assincrono", "formulario", "pagamento"]
+
+    def get_pagamento(self, s):
+        from . import servicos
+
+        meio = servicos.meio_pagamento(s)
+        return {"meio": meio, "ativo": servicos.meio_disponivel(meio), "minimo_centavos": servicos.MINIMO_CENTAVOS[meio]}
 
 
 class ServicoAdminSerializer(serializers.ModelSerializer):
+    # Comunicado de venda é atendido por outra API: só aceita o checkout.
+    aceita_pix_buscars = serializers.SerializerMethodField()
+
     class Meta:
         model = Servico
         fields = ["id", "codigo", "nome", "descricao", "preco_centavos", "assincrono", "ativo", "ordem",
-                  "preco_publico_centavos", "publico_ativo"]
+                  "preco_publico_centavos", "publico_ativo", "meio_pagamento", "aceita_pix_buscars"]
         read_only_fields = ["codigo", "assincrono"]
+
+    def get_aceita_pix_buscars(self, s):
+        return s.fonte != Servico.Fonte.COMUNICADO
+
+    def validate_meio_pagamento(self, meio):
+        if meio and self.instance is not None and not self.get_aceita_pix_buscars(self.instance):
+            raise serializers.ValidationError("Este serviço é sempre pago pelo Pix InfinitePay.")
+        return meio
 
     def validate(self, d):
         ativo = d.get("publico_ativo", getattr(self.instance, "publico_ativo", False))
@@ -106,11 +125,16 @@ class PedidoSerializer(serializers.ModelSerializer):
 
 
 class PedidoAdminSerializer(PedidoSerializer):
+    erros = serializers.SerializerMethodField()
     usuario = serializers.SerializerMethodField()
 
     class Meta(PedidoSerializer.Meta):
         fields = PedidoSerializer.Meta.fields + ["usuario", "custo_centavos", "origem", "comprador_email",
-                                                 "comprador_telefone", "reembolso_pendente", "reembolsado_em"]
+                                                 "comprador_telefone", "reembolso_pendente", "reembolsado_em", "erros"]
+
+    def get_erros(self, obj):
+        return [{"criado_em": e.criado_em, "etapa": e.etapa, "status_http": e.status_http,
+                 "motivo": e.motivo} for e in obj.erros.all()]
 
     def get_usuario(self, obj):
         if obj.usuario_id:

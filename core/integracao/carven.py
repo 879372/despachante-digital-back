@@ -36,12 +36,14 @@ _PROIBIDO = re.compile(r"carven|scvv", re.I)
 
 
 class ErroComunicado(Exception):
-    def __init__(self, interno, status_http=None, validacao=None, rede=False, nao_enviado=False):
+    def __init__(self, interno, status_http=None, validacao=None, rede=False, nao_enviado=False, etapa="", http_original=None):
         super().__init__(interno)
         self.interno = interno
         self.status_http = status_http
         self.validacao = [_PROIBIDO.sub("", str(v)).strip() for v in (validacao or []) if str(v).strip()]
         self.rede = rede
+        self.etapa = etapa
+        self.http_original = http_original
         self.nao_enviado = nao_enviado
 
     @property
@@ -76,22 +78,22 @@ class ClienteComunicado:
         if not renovar and (tok := cache.get(self.chave_token)):
             return tok
         if not configurado():
-            raise ErroComunicado("Credenciais não configuradas", status_http=401, nao_enviado=True)
+            raise ErroComunicado("Credenciais não configuradas", status_http=401, nao_enviado=True, etapa="login")
         try:
             r = requests.post(f"{self.url}/auth/login", json={"client_id": self.client_id, "client_secret": self.client_secret},
                               headers={"Accept": "application/json", "Content-Type": "application/json"},
                               timeout=self.timeout, allow_redirects=False)
             if 300 <= r.status_code < 400:
-                raise ErroComunicado("Login redirecionado; confira URL da API e WAF", status_http=503, nao_enviado=True)
+                raise ErroComunicado("Login redirecionado; confira URL da API e WAF", status_http=503, nao_enviado=True, etapa="login", http_original=r.status_code)
             dados = r.json()
         except (requests.RequestException, ValueError) as exc:
-            raise ErroComunicado("Falha de conexão ou resposta inválida no login", rede=True, nao_enviado=True) from exc
+            raise ErroComunicado("Falha de conexão ou resposta inválida no login", rede=True, nao_enviado=True, etapa="login") from exc
         if not isinstance(dados, dict):
-            raise ErroComunicado("Resposta de login inválida", status_http=502, nao_enviado=True)
+            raise ErroComunicado("Resposta de login inválida", status_http=502, nao_enviado=True, etapa="login")
         if r.status_code != 200 or not dados.get("access_token"):
             log.error("Comunicado: login recusado (HTTP %s %s)", r.status_code, dados.get("cod"))
             raise ErroComunicado(f"Login recusado: {dados.get('cod')}",
-                                 status_http=r.status_code if r.status_code >= 400 else 502, nao_enviado=True)
+                                 status_http=r.status_code if r.status_code >= 400 else 502, nao_enviado=True, etapa="login")
         try:
             ttl = max(1, int(dados.get("expires_after") or 3600) - 120)
         except (ValueError, TypeError):
@@ -112,7 +114,7 @@ class ClienteComunicado:
             cache.delete(self.chave_token)
             return self._req(metodo, caminho, corpo, binario, tentou=True)
         if 300 <= r.status_code < 400:
-            raise ErroComunicado("API redirecionada; confira URL e WAF", status_http=503)
+            raise ErroComunicado("API redirecionada; confira URL e WAF", status_http=503, http_original=r.status_code)
         if binario and r.status_code == 200:
             if not r.content.lstrip().startswith(b"%PDF-"):
                 raise ErroComunicado("Comprovante recebido não é PDF", status_http=502)

@@ -213,7 +213,7 @@ class AdminPedidosView(generics.ListAPIView):
     permission_classes = [EhAdmin]
 
     def get_queryset(self):
-        qs = Pedido.objects.select_related("servico", "usuario")
+        qs = Pedido.objects.select_related("servico", "usuario").prefetch_related("erros")
         if s := self.request.query_params.get("status"):
             qs = qs.filter(status=s)
         if o := self.request.query_params.get("origem"):
@@ -248,6 +248,10 @@ def retorno_fonte(request, token):
     except ValueError:
         return HttpResponse(status=400)
 
+    evento = str(payload.get("evento") or request.headers.get("x-buscars-event", ""))
+    if evento.startswith("recarga."):
+        return _retorno_recarga(payload)
+
     protocolo = extrair_protocolo(payload)
     pedido = Pedido.objects.filter(protocolo_fonte=protocolo).select_related("servico").first() if protocolo else None
     if pedido:
@@ -255,6 +259,20 @@ def retorno_fonte(request, token):
         servicos.sincronizar_pedido(pedido, forcar=True)
     else:
         log.info("Retorno para protocolo desconhecido: %s", protocolo)
+    return HttpResponse(status=204)
+
+
+def _retorno_recarga(payload):
+    """Aviso de Pix pago/estornado. Só cutuca: o status vem do GET com a nossa chave."""
+    recarga_id = str(payload.get("recargaId") or "")[:64]
+    c = Cobranca.objects.filter(id_externo=recarga_id, meio=Cobranca.Meio.FONTE).first() if recarga_id else None
+    if not c:
+        log.info("Aviso de recarga não criada por nós (ex.: painel): %s", recarga_id[:12])
+        return HttpResponse(status=204)
+    try:
+        servicos.verificar_recarga_fonte(c.pk, forcar=True, levantar_erro=True)
+    except ErroFonte:
+        return HttpResponse(status=503)  # a fonte reenvia o aviso
     return HttpResponse(status=204)
 
 

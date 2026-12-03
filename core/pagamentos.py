@@ -16,7 +16,7 @@ from rest_framework.throttling import UserRateThrottle
 
 from . import servicos
 from .integracao import infinitepay
-from .models import Cobranca, Servico
+from .models import Cobranca, Configuracao, Servico
 from .serializers import NovoPedidoSerializer
 from .permissoes import EhAdmin
 
@@ -28,21 +28,27 @@ class ThrottlePagamento(UserRateThrottle):
 
 
 def _json(c):
-    return {
+    d = {
         "id": str(c.id),
         "tipo": c.tipo,
         "status": c.status,
         "status_display": c.get_status_display(),
         "valor_centavos": c.valor_centavos,
-        "url": c.link_url if c.status == Cobranca.Status.PENDENTE else None,
+        "url": (c.link_url or None) if c.status == Cobranca.Status.PENDENTE else None,
         "pedido_id": str(c.pedido_id) if c.pedido_id else None,
         "servico": c.servico.nome if c.servico_id else None,
         "placa": c.placa,
         "mensagem": c.mensagem,
         "forma": c.capture_method,
+        "meio": c.meio,
         "criado_em": c.criado_em,
         "pago_em": c.pago_em,
     }
+    if c.meio == Cobranca.Meio.FONTE and c.status == Cobranca.Status.PENDENTE:
+        d["pix_copia_cola"] = c.pix_copia_cola
+        d["pix_qr_base64"] = c.pix_qr_base64
+        d["expira_em"] = c.expira_em
+    return d
 
 
 def _indisponivel():
@@ -58,10 +64,10 @@ class PagarPedidoSerializer(NovoPedidoSerializer):
 @api_view(["POST"])
 @throttle_classes([ThrottlePagamento])
 def pagar_pedido(request):
-    if not infinitepay.configurado():
-        return _indisponivel()
     ser = PagarPedidoSerializer(data=request.data)
     ser.is_valid(raise_exception=True)
+    if not servicos.meio_disponivel(servicos.meio_pagamento(ser.validated_data["servico"])):
+        return _indisponivel()
     try:
         c = servicos.iniciar_checkout_pedido(request.user, ser.validated_data["servico"], ser.validated_data["placa"], dados=ser.validated_data.get("dados"))
     except ValueError as exc:
@@ -74,7 +80,7 @@ def pagar_pedido(request):
 @api_view(["POST"])
 @throttle_classes([ThrottlePagamento])
 def pagar_recarga(request):
-    if not infinitepay.configurado():
+    if not servicos.meio_disponivel(servicos.meio_pagamento()):
         return _indisponivel()
     try:
         valor = int(request.data.get("valor_centavos"))
@@ -93,7 +99,10 @@ def pagar_recarga(request):
 def cobranca(request, pk):
     """GET: situação. POST: confirmar com os dados que voltam do checkout (slug, transaction_nsu)."""
     c = get_object_or_404(Cobranca, pk=pk, usuario=request.user)
-    if request.method == "POST":
+    if c.meio == Cobranca.Meio.FONTE:
+        # Pix direto: GET e POST conferem na fonte (no máximo a cada 4 s por cobrança).
+        c = servicos.verificar_recarga_fonte(c.pk)
+    elif request.method == "POST":
         c = servicos.confirmar_cobranca(
             c.pk,
             transaction_nsu=str(request.data.get("transaction_nsu", ""))[:80],
@@ -154,5 +163,27 @@ def admin_pagamentos(request):
         d = _json(c)
         d["usuario"] = (c.usuario.first_name or c.usuario.username) if c.usuario_id else f"{c.comprador_nome or 'Visitante'} (site)"
         d["valor_pago_centavos"] = c.valor_pago_centavos
+        d.pop("pix_copia_cola", None); d.pop("pix_qr_base64", None)
         lista.append(d)
     return Response(lista)
+
+
+MEIOS = [m for m, _ in Cobranca.Meio.choices]
+
+
+@api_view(["GET", "PATCH"])
+@permission_classes([EhAdmin])
+def admin_config(request):
+    """Meio das recargas e dos pagamentos de CRLV/código de segurança."""
+    cfg = Configuracao.atual()
+    if request.method == "PATCH":
+        meio = request.data.get("recarga_meio")
+        if meio not in MEIOS:
+            return Response({"recarga_meio": ["Escolha CHECKOUT ou FONTE."]}, status=400)
+        cfg.recarga_meio = meio
+        cfg.save(update_fields=["recarga_meio", "atualizado_em"])
+        log.info("Meio de recarga alterado para %s por %s", meio, request.user.pk)
+    return Response({
+        "recarga_meio": cfg.recarga_meio,
+        "meios": [{"valor": m, "nome": n, "disponivel": servicos.meio_disponivel(m)} for m, n in Cobranca.Meio.choices],
+    })

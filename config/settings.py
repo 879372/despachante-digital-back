@@ -181,6 +181,10 @@ INFINITEPAY = {
     "VALIDADE_HORAS": int(env("INFINITEPAY_VALIDADE_HORAS", "2")),
 }
 
+# Meio inicial das recargas (CHECKOUT = InfinitePay, FONTE = Pix direto nos créditos de consulta).
+# Depois de criado, troca-se em Gestão → Resumo.
+RECARGA_MEIO_INICIAL = env("RECARGA_MEIO_INICIAL", "FONTE")
+
 # Até 2 anexos de 5 MB codificados em base64 no formulário de comunicado.
 DATA_UPLOAD_MAX_MEMORY_SIZE = 15 * 1024 * 1024
 

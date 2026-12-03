@@ -96,6 +96,12 @@ class Servico(models.Model):
     preco_publico_centavos = models.PositiveIntegerField(default=0, help_text="Preço no site público")
     publico_ativo = models.BooleanField(default=False, help_text="Disponível no site público")
     ordem = models.PositiveSmallIntegerField(default=0)
+    # Por onde o cliente paga a diferença de saldo neste serviço. Vazio = segue o padrão da Gestão.
+    meio_pagamento = models.CharField(
+        max_length=10, blank=True, default="",
+        choices=[("CHECKOUT", "Pix InfinitePay (sua conta)"), ("FONTE", "Pix Buscars (créditos de consulta)")],
+        help_text="Vazio = usa o meio padrão definido na Gestão",
+    )
 
     class Meta:
         ordering = ["ordem", "nome"]
@@ -112,8 +118,9 @@ class Pedido(models.Model):
         SUCESSO = "SUCESSO", "Concluído"
         SEM_RESULTADO = "SEM_RESULTADO", "Sem resultado"
         FALHA = "FALHA", "Falhou"
+        ERRO = "ERRO", "Erro — requer atenção"
 
-    ABERTOS = (Status.PENDENTE, Status.PROCESSANDO)
+    ABERTOS = (Status.PENDENTE, Status.PROCESSANDO, Status.ERRO)
 
     class Origem(models.TextChoices):
         PAINEL = "PAINEL", "Painel"
@@ -165,6 +172,19 @@ class Pedido(models.Model):
     @property
     def aberto(self):
         return self.status in self.ABERTOS
+
+
+class ErroPedido(models.Model):
+    pedido = models.ForeignKey(Pedido, on_delete=models.CASCADE, related_name="erros")
+    criado_em = models.DateTimeField(auto_now_add=True)
+    etapa = models.CharField(max_length=30)
+    status_http = models.PositiveSmallIntegerField(null=True, blank=True)
+    motivo = models.CharField(max_length=255)
+
+    class Meta:
+        ordering = ["-criado_em", "-pk"]
+        verbose_name = "erro de pedido"
+        verbose_name_plural = "erros de pedidos"
 
 
 class Movimentacao(models.Model):
@@ -240,6 +260,11 @@ class Cobranca(models.Model):
         PENDENTE = "PENDENTE", "Aguardando pagamento"
         PAGA = "PAGA", "Paga"
         CANCELADA = "CANCELADA", "Cancelada"
+        ESTORNADA = "ESTORNADA", "Estornada"
+
+    class Meio(models.TextChoices):
+        CHECKOUT = "CHECKOUT", "Checkout (InfinitePay)"
+        FONTE = "FONTE", "Pix direto nos créditos de consulta"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     usuario = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="cobrancas")
@@ -257,6 +282,13 @@ class Cobranca(models.Model):
     placa = models.CharField(max_length=7, blank=True)
     pedido = models.ForeignKey(Pedido, null=True, blank=True, on_delete=models.SET_NULL, related_name="cobrancas")
     mensagem = models.CharField(max_length=255, blank=True)
+    meio = models.CharField(max_length=10, choices=Meio.choices, default=Meio.CHECKOUT)
+    # Pix direto na carteira da fonte (meio FONTE). Nunca expor o id externo.
+    id_externo = models.CharField(max_length=64, blank=True, db_index=True)
+    pix_copia_cola = models.TextField(blank=True)
+    pix_qr_base64 = models.TextField(blank=True)
+    expira_em = models.DateTimeField(null=True, blank=True)
+    verificado_em = models.DateTimeField(null=True, blank=True)
     # Dados do checkout
     link_url = models.URLField(max_length=500, blank=True)
     slug = models.CharField(max_length=80, blank=True, db_index=True)
@@ -274,3 +306,24 @@ class Cobranca(models.Model):
     @property
     def order_nsu(self):
         return self.id.hex
+
+
+class Configuracao(models.Model):
+    """Ajustes do sistema alteráveis pela Gestão (linha única, pk=1)."""
+
+    recarga_meio = models.CharField(
+        max_length=10, choices=Cobranca.Meio.choices, default=Cobranca.Meio.CHECKOUT,
+        help_text="Por onde entram as recargas de saldo e os pagamentos de CRLV/código de segurança",
+    )
+    atualizado_em = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "configuração"
+        verbose_name_plural = "configuração"
+
+    @classmethod
+    def atual(cls):
+        obj = cls.objects.filter(pk=1).first()
+        if obj is None:
+            obj, _ = cls.objects.get_or_create(pk=1, defaults={"recarga_meio": settings.RECARGA_MEIO_INICIAL})
+        return obj

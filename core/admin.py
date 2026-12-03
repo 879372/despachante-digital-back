@@ -2,7 +2,7 @@ from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin
 
 from . import servicos
-from .models import Cobranca, Conversa, Mensagem, Movimentacao, Pedido, Servico, Usuario
+from .models import Cobranca, Conversa, ErroPedido, Mensagem, Movimentacao, Pedido, Servico, Usuario
 
 
 @admin.register(Usuario)
@@ -18,8 +18,33 @@ class ServicoAdmin(admin.ModelAdmin):
     list_editable = ["preco_centavos", "ativo", "ordem"]
 
 
+class ErroPedidoInline(admin.TabularInline):
+    model = ErroPedido
+    extra = 0
+    fields = readonly_fields = ["criado_em", "etapa", "status_http", "motivo"]
+    can_delete = False
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(ErroPedido)
+class ErroPedidoAdmin(admin.ModelAdmin):
+    list_display = ["criado_em", "pedido", "etapa", "status_http", "motivo"]
+    list_filter = ["etapa", "status_http"]
+    search_fields = ["pedido__placa", "pedido__id"]
+    readonly_fields = [f.name for f in ErroPedido._meta.fields]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
 @admin.register(Pedido)
 class PedidoAdmin(admin.ModelAdmin):
+    inlines = [ErroPedidoInline]
     list_display = ["criado_em", "usuario", "servico", "placa", "status", "valor_centavos", "custo_centavos", "estornado"]
     list_filter = ["status", "servico", "envio_incerto"]
     search_fields = ["placa", "usuario__username", "protocolo_fonte"]

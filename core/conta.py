@@ -143,11 +143,17 @@ def validar_codigo(request, codigo):
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def config_publica(request):
+    meio = servicos.meio_pagamento()
     return Response({
         "bonus_indicacao_centavos": settings.BONUS_INDICACAO_CENTAVOS,
         "bonus_gatilho": settings.BONUS_INDICACAO_GATILHO,
         "suporte_email": settings.SUPORTE_EMAIL,
+        # Comunicado de venda: sempre pelo checkout.
         "checkout_ativo": infinitepay.configurado(),
+        # Recarga de saldo e pagamento de CRLV/código de segurança.
+        "recarga_meio": meio,
+        "recarga_ativa": servicos.meio_disponivel(meio),
+        "recarga_minimo_centavos": servicos.MINIMO_CENTAVOS[meio],
     })
 
 

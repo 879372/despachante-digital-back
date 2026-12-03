@@ -88,16 +88,19 @@ class CodigoSegurancaTeste(BaseTeste):
         self.u.refresh_from_db()
         self.assertEqual(self.u.saldo_centavos, 10000)
 
-    def test_erro_temporario_fica_pendente_para_reenvio(self):
+    def test_erro_temporario_exibe_erro_e_permite_recuperacao(self):
         fonte = FonteFalsa(erro=ErroFonte("rede", rede=True))
         r = self.pedir("codigo-seguranca", fonte)
         self.assertEqual(r.status_code, 202)
-        self.assertEqual(r.data["status"], "PENDENTE")
+        self.assertEqual(r.data["status"], "ERRO")
+        self.assertIn("suporte", r.data["mensagem"])
+        self.assertNotIn("erros", r.data)
         pedido = Pedido.objects.get()
         ok = FonteFalsa(consulta={"resultado": {"encontrado": True, "dados": {"codigo_seguranca": "999"}}})
         sincronizar_pedido(pedido, ok, forcar=True)
         pedido.refresh_from_db()
         self.assertEqual(pedido.status, "SUCESSO")
+        self.assertEqual(pedido.erros.count(), 1)
         self.assertEqual(fonte.chamadas[0][3], ok.chamadas[0][3])  # mesma idempotency-key
 
 
@@ -448,7 +451,8 @@ class RespostaFalsa:
         return self._dados
 
 
-@override_settings(INFINITEPAY=IP, FRONTEND_URL="http://app.teste", BONUS_INDICACAO_GATILHO="primeira_recarga")
+@override_settings(INFINITEPAY=IP, FRONTEND_URL="http://app.teste", BONUS_INDICACAO_GATILHO="primeira_recarga",
+                   RECARGA_MEIO_INICIAL="CHECKOUT")
 class PagamentoTeste(TestCase):
     def setUp(self):
         cache.clear()
@@ -525,6 +529,57 @@ class PagamentoTeste(TestCase):
         self.assertEqual(r.data["status"], "PENDENTE")
         self.u.refresh_from_db()
         self.assertEqual(self.u.saldo_centavos, 1000)
+
+    def test_simulacao_pagamento_crlv_resultado_pdf_e_download(self):
+        fonte = FonteFalsa(
+            emissao={"consultaId": "simulado-crlv", "status": "PENDENTE"},
+            status={"status": "SUCESSO", "resultado": {
+                "dados": {"placa": "ABC1D23", "exercicio": "2026", "provedor": "interno"},
+                "documento": {"base64": PDF, "formato": "pdf"},
+            }},
+        )
+        # Qualquer acesso externo não simulado faz este teste falhar.
+        with mock.patch("requests.sessions.Session.request", side_effect=AssertionError("Rede externa bloqueada")), \
+             mock.patch("core.integracao.infinitepay.requests.post", side_effect=self.falso_post()), \
+             mock.patch("core.servicos.ClienteFonte", return_value=fonte):
+            checkout = self.api.post("/api/pagamentos/pedido/", {"servico": "crlv-rn", "placa": "ABC1D23"}, format="json")
+            self.assertEqual(checkout.status_code, 201)
+            cid = checkout.data["id"]
+            confirmar = lambda: self.api.post(f"/api/pagamentos/{cid}/", {"slug": "simulado", "transaction_nsu": "simulado"}, format="json")
+            pago = confirmar()
+            self.assertEqual(pago.status_code, 200)
+            self.assertEqual(pago.data["status"], "PAGA")
+            pid = pago.data["pedido_id"]
+            self.assertEqual(self.api.get(f"/api/pedidos/{pid}/").data["status"], "PENDENTE")
+            # Simula a espera mínima entre verificações, sem pausar o teste.
+            from datetime import timedelta
+            from django.utils import timezone
+            Pedido.objects.filter(pk=pid).update(ultima_verificacao=timezone.now() - timedelta(minutes=2))
+            pronto = self.api.post(f"/api/pedidos/{pid}/atualizar/", {}, format="json")
+            self.assertEqual(pronto.status_code, 200)
+            self.assertEqual(pronto.data["status"], "SUCESSO")
+            self.assertTrue(pronto.data["tem_documento"])
+            esperado = {"dados": {"placa": "ABC1D23", "exercicio": "2026"}}
+            self.assertEqual(pronto.data["resultado"], esperado)
+            # Novas leituras e confirmação repetida preservam o mesmo resultado.
+            self.assertEqual(confirmar().data["pedido_id"], pid)
+            detalhe = self.api.get(f"/api/pedidos/{pid}/")
+            self.assertEqual(detalhe.data["resultado"], esperado)
+            self.assertEqual(self.api.get("/api/pedidos/").data["results"][0]["id"], pid)
+            for _ in range(2):
+                download = self.api.get(f"/api/pedidos/{pid}/documento/")
+                self.assertEqual(download.status_code, 200)
+                self.assertEqual(b"".join(download.streaming_content), base64.b64decode(PDF))
+                download.close()
+            outro = APIClient()
+            outro.force_authenticate(Usuario.objects.create_user("simulado-outro", password="senha-teste-123"))
+            self.assertEqual(outro.get(f"/api/pedidos/{pid}/documento/").status_code, 404)
+        self.assertEqual(Pedido.objects.count(), 1)
+        self.assertEqual(Movimentacao.objects.filter(tipo="PAGAMENTO").count(), 1)
+        self.assertEqual(Movimentacao.objects.filter(tipo="DEBITO").count(), 1)
+        self.u.refresh_from_db()
+        self.assertEqual(self.u.saldo_centavos, 0)
+        self.assertEqual([c[0] for c in fonte.chamadas], ["emissao", "status"])
 
     def test_webhook_confirma_no_provedor(self):
         with mock.patch("core.integracao.infinitepay.requests.post", side_effect=self.falso_post()):

@@ -32,9 +32,10 @@ MENSAGEM_PADRAO = "Não foi possível concluir a solicitação agora."
 
 
 class ErroFonte(Exception):
-    def __init__(self, interno, status_http=None, detalhes=None, rede=False):
+    def __init__(self, interno, status_http=None, detalhes=None, rede=False, codigo=""):
         super().__init__(interno)
         self.interno = interno
+        self.codigo = codigo or ""
         self.status_http = status_http
         self.detalhes = detalhes or {}
         self.rede = rede
@@ -99,7 +100,9 @@ class ClienteFonte:
                 msg = dados.get("message") or dados.get("mensagem") or dados.get("error") or resp.text[:200]
                 nivel = log.error if resp.status_code in (401, 402) else log.warning
                 nivel("Fonte: HTTP %s em %s %s: %s", resp.status_code, metodo, caminho, msg)
-                raise ErroFonte(msg, status_http=resp.status_code, detalhes=dados.get("details"))
+                codigo = dados.get("code") or dados.get("codigo") or dados.get("error")
+                raise ErroFonte(msg, status_http=resp.status_code, detalhes=dados.get("details"),
+                                codigo=codigo if isinstance(codigo, str) else "")
 
             return resp.status_code, dados.get("data", dados)
 
@@ -121,6 +124,14 @@ class ClienteFonte:
 
     def saldo(self):
         return self._requisicao("GET", "/v1/saldo", tentativas=1)[1]
+
+    def criar_recarga(self, valor_centavos, idempotencia):
+        """Cobrança Pix que credita a carteira pré-paga desta chave quando paga."""
+        corpo = {"valorCentavos": int(valor_centavos), "metodo": "PIX"}
+        return self._requisicao("POST", "/v1/carteira/recarga", corpo, idempotencia, tentativas=2)[1]
+
+    def consultar_recarga(self, recarga_id):
+        return self._requisicao("GET", f"/v1/carteira/recarga/{quote(recarga_id, safe='')}", tentativas=1)[1]
 
     def catalogo(self):
         return self._requisicao("GET", "/v1/catalogo", tentativas=1)[1]

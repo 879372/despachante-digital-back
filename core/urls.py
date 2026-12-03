@@ -52,5 +52,6 @@ urlpatterns = [
     path("publico/chat/<str:token>/mensagens/", chat.visitante_mensagens),
     path("publico/chat/<str:token>/nao-lidas/", chat.visitante_nao_lidas),
     path("admin/pagamentos/", pagamentos.admin_pagamentos),
+    path("admin/config/", pagamentos.admin_config),
     path("retorno/<str:token>/", views.retorno_fonte),
 ]
