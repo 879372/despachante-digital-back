@@ -111,6 +111,7 @@ class PedidoSerializer(serializers.ModelSerializer):
     servico = serializers.CharField(source="servico.nome", read_only=True)
     servico_codigo = serializers.CharField(source="servico.codigo", read_only=True)
     status_display = serializers.CharField(source="get_status_display", read_only=True)
+    resultado = serializers.SerializerMethodField()
     tem_documento = serializers.SerializerMethodField()
     codigo_seguranca = serializers.CharField(source="destaque", read_only=True)
 
@@ -120,8 +121,14 @@ class PedidoSerializer(serializers.ModelSerializer):
                   "mensagem", "codigo_seguranca", "resultado", "tem_documento", "estornado",
                   "criado_em", "atualizado_em"]
 
+    def get_resultado(self, obj):
+        from .documentos import sem_binarios
+        request = self.context.get("request")
+        return sem_binarios(obj.resultado) if request and request.user.is_staff else None
+
     def get_tem_documento(self, obj):
-        return bool(obj.documento)
+        from .documentos import tem_documento
+        return tem_documento(obj)
 
 
 class PedidoAdminSerializer(PedidoSerializer):

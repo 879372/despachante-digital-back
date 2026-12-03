@@ -87,7 +87,7 @@ class PedidosView(generics.ListAPIView):
         except servicos.SaldoInsuficiente as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_402_PAYMENT_REQUIRED)
         codigo = status.HTTP_201_CREATED if not pedido.aberto else status.HTTP_202_ACCEPTED
-        return Response(PedidoSerializer(pedido).data, status=codigo)
+        return Response(PedidoSerializer(pedido, context={"request": request}).data, status=codigo)
 
 
 def _pedido_do_usuario(request, pk):
@@ -100,20 +100,23 @@ def _pedido_do_usuario(request, pk):
 @api_view(["GET"])
 def pedido_detalhe(request, pk):
     pedido = _pedido_do_usuario(request, pk)
-    return Response(PedidoSerializer(pedido).data)
+    return Response(PedidoSerializer(pedido, context={"request": request}).data)
 
 
 @api_view(["POST"])
 def pedido_atualizar(request, pk):
     """Verifica o andamento na hora (limitado a 1x por minuto por pedido)."""
     pedido = servicos.sincronizar_pedido(_pedido_do_usuario(request, pk))
-    return Response(PedidoSerializer(pedido).data)
+    return Response(PedidoSerializer(pedido, context={"request": request}).data)
 
 
 @api_view(["GET"])
 def pedido_documento(request, pk):
     pedido = _pedido_do_usuario(request, pk)
-    ext = pedido.documento.name.rsplit(".", 1)[-1] if pedido.documento else "pdf"
+    if not pedido.documento:
+        from .documentos import baixar_pdf_resultado
+        return baixar_pdf_resultado(pedido)
+    ext = pedido.documento.name.rsplit(".", 1)[-1]
     return _arquivo(pedido.documento, f"{pedido.servico.codigo.upper()}-{pedido.placa}.{ext}")
 
 

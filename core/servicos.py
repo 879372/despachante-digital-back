@@ -218,7 +218,13 @@ def aplicar_retorno(pedido_id, dados, enviado=False):
                     pedido.documento.save(nome, ContentFile(conteudo), save=False)
                 except (binascii.Error, ValueError):
                     log.error("Pedido %s: documento base64 inválido", pedido.pk)
-            limpo = higienizar(resultado)
+            from .documentos import extrair_pdf, sem_binarios
+            if not pedido.documento:
+                pdf = extrair_pdf(resultado)
+                if pdf:
+                    pedido.documento.save(f"{pedido.servico.codigo}-{pedido.placa}-{pedido.pk.hex[:8]}.pdf",
+                                          ContentFile(pdf), save=False)
+            limpo = higienizar(sem_binarios(resultado))
             pedido.resultado = limpo
             pedido.destaque = extrair_codigo_seguranca(limpo)[:120]
             pedido.status = Pedido.Status.SUCESSO

@@ -186,6 +186,7 @@ def _pedido(token):
 
 
 def _pedido_json(p):
+    from .documentos import tem_documento
     return {
         "servico": p.servico.nome,
         "servico_codigo": p.servico.codigo,
@@ -195,8 +196,8 @@ def _pedido_json(p):
         "status_display": p.get_status_display(),
         "mensagem": p.mensagem,
         "codigo_seguranca": p.destaque,
-        "resultado": p.resultado if p.status == Pedido.Status.SUCESSO else None,
-        "tem_documento": bool(p.documento),
+        "resultado": None,
+        "tem_documento": tem_documento(p),
         "valor_centavos": p.valor_centavos,
         "reembolso_pendente": p.reembolso_pendente,
         "reembolsado": bool(p.reembolsado_em),
@@ -220,7 +221,8 @@ def pedido_atualizar(request, token):
 def pedido_documento(request, token):
     p = _pedido(token)
     if not p.documento:
-        raise Http404
+        from .documentos import baixar_pdf_resultado
+        return baixar_pdf_resultado(p)
     ext = p.documento.name.rsplit(".", 1)[-1]
     tipo = mimetypes.guess_type(p.documento.name)[0] or "application/octet-stream"
     return FileResponse(p.documento.open("rb"), content_type=tipo, as_attachment=True,

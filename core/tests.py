@@ -560,11 +560,12 @@ class PagamentoTeste(TestCase):
             self.assertEqual(pronto.data["status"], "SUCESSO")
             self.assertTrue(pronto.data["tem_documento"])
             esperado = {"dados": {"placa": "ABC1D23", "exercicio": "2026"}}
-            self.assertEqual(pronto.data["resultado"], esperado)
+            self.assertIsNone(pronto.data["resultado"])
+            self.assertEqual(Pedido.objects.get(pk=pid).resultado, esperado)
             # Novas leituras e confirmação repetida preservam o mesmo resultado.
             self.assertEqual(confirmar().data["pedido_id"], pid)
             detalhe = self.api.get(f"/api/pedidos/{pid}/")
-            self.assertEqual(detalhe.data["resultado"], esperado)
+            self.assertIsNone(detalhe.data["resultado"])
             self.assertEqual(self.api.get("/api/pedidos/").data["results"][0]["id"], pid)
             for _ in range(2):
                 download = self.api.get(f"/api/pedidos/{pid}/documento/")
