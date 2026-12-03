@@ -44,10 +44,6 @@ class BaseTeste(TestCase):
         self.api.force_authenticate(self.u)
         self.crlv = Servico.objects.get(codigo="crlv-rn")
         self.crv = Servico.objects.get(codigo="codigo-seguranca")
-        # Estes testes cobrem compra com carteira; Pix direto exige pagamento prévio.
-        for servico in (self.crlv, self.crv):
-            servico.meio_pagamento = "CHECKOUT"
-            servico.save(update_fields=["meio_pagamento"])
 
     def pedir(self, servico, fonte, placa="abc-1d23"):
         with mock.patch("core.servicos.ClienteFonte", return_value=fonte):

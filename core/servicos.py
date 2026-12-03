@@ -108,6 +108,8 @@ def _registrar_erro_pedido(pedido, erro, etapa):
     http = getattr(erro, "http_original", None) or erro.status_http
     if http and 300 <= http < 400:
         motivo = "API retornou redirecionamento em vez da resposta esperada. Verifique URL e WAF."
+    elif http == 402 and pedido.servico.fonte == Servico.Fonte.CONSULTA:
+        motivo = "Saldo insuficiente na carteira do fornecedor de consultas. Recarregue a conta pré-paga da integração; o saldo do cliente é separado."
     elif erro.rede:
         motivo = "Falha de conexão ou resposta inválida da integração."
     else:
@@ -333,10 +335,8 @@ def meio_disponivel(meio):
 
 
 def valor_a_pagar(usuario, servico):
-    """Pix na fonte financia a consulta; checkout permite complementar o saldo interno."""
+    """Quanto falta para pagar o serviço, respeitando o mínimo do meio de pagamento."""
     meio = meio_pagamento(servico)
-    if meio == Cobranca.Meio.FONTE:
-        return max(servico.preco_centavos, MINIMO_CENTAVOS[meio])
     falta = servico.preco_centavos - usuario.saldo_centavos
     return 0 if falta <= 0 else max(falta, MINIMO_CENTAVOS[meio])
 
