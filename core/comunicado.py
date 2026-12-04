@@ -111,8 +111,8 @@ class ComunicadoVendaSerializer(serializers.Serializer):
 
     def validate_crv_numero(self, v):
         v = so_digitos(v)
-        if not v:
-            raise serializers.ValidationError("Informe o número do CRV.")
+        if not re.fullmatch(r"[0-9]{12}", v):
+            raise serializers.ValidationError("O número do CRV deve ter exatamente 12 dígitos.")
         return v
 
     def validate_crv_codigo_seguranca(self, v):

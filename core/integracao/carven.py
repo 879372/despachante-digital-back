@@ -161,6 +161,9 @@ def situacao(dados):
         codigo = int(s.get("codigo"))
     except (TypeError, ValueError):
         codigo = 0
+    # Em homologação, a Carven também retorna código 3 para "Bloqueada".
+    if str(s.get("nome") or "").strip().casefold() == "bloqueada":
+        codigo = BLOQUEADA
     erro = dados.get("ultimo_erro") or s.get("ultimo_erro") or {}
     erro = erro if isinstance(erro, dict) else {}
     descricao = erro.get("descricacao") or erro.get("descricao") or ""

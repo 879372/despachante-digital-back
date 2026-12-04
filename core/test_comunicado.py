@@ -20,7 +20,7 @@ def formulario():
             "comprador": {"tipo_pessoa": "F", "documento": "11144477735", "nome": "Joao Silva"},
             "endereco_comprador": {"cep": "59000000", "logradouro": "Rua A", "numero": "1", "bairro": "Centro", "cidade_ibge": "2408102"},
             "venda_data": "2026-01-10", "venda_valor": "10000.00", "renavam": "00123456797",
-            "ano_fabricacao": 2020, "ano_modelo": 2021, "crv_numero": "123456789", "crv_codigo_seguranca": "12345678901",
+            "ano_fabricacao": 2020, "ano_modelo": 2021, "crv_numero": "000123456789", "crv_codigo_seguranca": "12345678901",
             "crv_via": 1, "crv_data_emissao": "2020-01-01", "crv_uf": "RN"}
 
 
@@ -80,6 +80,16 @@ class ComunicadoFluxoTeste(TestCase):
         self.assertFalse(Movimentacao.objects.exists())
         self.fonte.inserir.assert_not_called()
 
+    def test_crv_com_tamanho_invalido_nao_cria_pedido(self):
+        for numero in ("123456789", "1234567890123"):
+            with self.subTest(numero=numero):
+                dados = formulario()
+                dados["crv_numero"] = numero
+                self.assertEqual(self.pedir(dados).status_code, 400)
+        self.assertFalse(Pedido.objects.exists())
+        self.assertFalse(Movimentacao.objects.exists())
+        self.fonte.inserir.assert_not_called()
+
     def test_cpf_invalido_nao_debita(self):
         dados = formulario(); dados["comprador"]["documento"] = "11111111111"
         self.assertEqual(self.pedir(dados).status_code, 400)
@@ -89,7 +99,11 @@ class ComunicadoFluxoTeste(TestCase):
         self.fonte.inserir.return_value = ("PROTO-1", True)
         self.assertEqual(self.pedir().status_code, 202)
         self.fonte.transmitir.assert_not_called()
-        self.fonte.detalhes.return_value = {"situacao": {"codigo": 1}}
+        self.fonte.detalhes.return_value = {"situacao": {"codigo": 3, "nome": "Bloqueada"}}
+        servicos.sincronizar_pedido(Pedido.objects.get(), forcar=True)
+        self.assertEqual(Pedido.objects.get().status, "PROCESSANDO")
+        self.fonte.transmitir.assert_not_called()
+        self.fonte.comprovante.assert_not_called()
         with mock.patch("core.servicos._verificar_comunicado", wraps=servicos._verificar_comunicado):
             # Após transmissão, consulta final indica sucesso.
             self.fonte.detalhes.side_effect = [{"situacao": {"codigo": 1}}, {"situacao": {"codigo": 2}}]
