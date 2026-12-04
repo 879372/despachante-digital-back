@@ -16,6 +16,7 @@ from django.core.cache import cache
 
 log = logging.getLogger("core.integracao")
 
+USER_AGENT = "DespachanteDigital/1.0"
 CHAVE_TOKEN = "carven:token"
 
 # situacao.codigo
@@ -81,7 +82,7 @@ class ClienteComunicado:
             raise ErroComunicado("Credenciais não configuradas", status_http=401, nao_enviado=True, etapa="login")
         try:
             r = requests.post(f"{self.url}/auth/login", json={"client_id": self.client_id, "client_secret": self.client_secret},
-                              headers={"Accept": "application/json", "Content-Type": "application/json"},
+                              headers={"User-Agent": USER_AGENT, "Accept": "application/json", "Content-Type": "application/json"},
                               timeout=self.timeout, allow_redirects=False)
             if 300 <= r.status_code < 400:
                 raise ErroComunicado("Login redirecionado; confira URL da API e WAF", status_http=503, nao_enviado=True, etapa="login", http_original=r.status_code)
@@ -102,7 +103,7 @@ class ClienteComunicado:
         return dados["access_token"]
 
     def _req(self, metodo, caminho, corpo=None, binario=False, tentou=False):
-        cab = {"Authorization": f"Bearer {self._token()}", "Accept": "application/pdf" if binario else "application/json",
+        cab = {"User-Agent": USER_AGENT, "Authorization": f"Bearer {self._token()}", "Accept": "application/pdf" if binario else "application/json",
                "Cache-Control": "no-cache", "Content-Type": "application/json"}
         try:
             r = requests.request(metodo, f"{self.url}{caminho}", json=corpo, headers=cab,
