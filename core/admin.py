@@ -2,7 +2,7 @@ from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin
 
 from . import servicos
-from .models import Cobranca, Conversa, ErroPedido, Mensagem, Movimentacao, Pedido, Servico, Usuario
+from .models import CancelamentoComunicado, Cobranca, Conversa, ErroPedido, Mensagem, Movimentacao, Pedido, Servico, Usuario
 
 
 @admin.register(Usuario)
@@ -16,6 +16,30 @@ class UsuarioAdmin(UserAdmin):
 class ServicoAdmin(admin.ModelAdmin):
     list_display = ["nome", "codigo", "preco_centavos", "assincrono", "ativo", "ordem"]
     list_editable = ["preco_centavos", "ativo", "ordem"]
+
+
+class CancelamentoInline(admin.TabularInline):
+    model = CancelamentoComunicado
+    extra = 0
+    can_delete = False
+    fields = readonly_fields = ["criado_em", "solicitante", "motivo_nome", "status", "mensagem", "confirmado_em"]
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(CancelamentoComunicado)
+class CancelamentoAdmin(admin.ModelAdmin):
+    list_display = ["criado_em", "pedido", "solicitante", "motivo_nome", "status", "confirmado_em"]
+    list_filter = ["status"]
+    search_fields = ["pedido__placa", "solicitante__username"]
+    readonly_fields = [f.name for f in CancelamentoComunicado._meta.fields]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 class ErroPedidoInline(admin.TabularInline):
@@ -44,7 +68,7 @@ class ErroPedidoAdmin(admin.ModelAdmin):
 
 @admin.register(Pedido)
 class PedidoAdmin(admin.ModelAdmin):
-    inlines = [ErroPedidoInline]
+    inlines = [ErroPedidoInline, CancelamentoInline]
     list_display = ["criado_em", "usuario", "servico", "placa", "status", "valor_centavos", "custo_centavos", "estornado"]
     list_filter = ["status", "servico", "envio_incerto"]
     search_fields = ["placa", "usuario__username", "protocolo_fonte"]

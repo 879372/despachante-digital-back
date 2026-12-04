@@ -78,8 +78,20 @@ def pagar_bonus_indicacao(indicado_id):
 
 # --- Pedidos ----------------------------------------------------------------
 
+MENSAGEM_INDISPONIVEL = "Serviço indisponível no momento."
+
+
+def garantir_vendavel(servico, preco_centavos):
+    """Nunca vende abaixo do custo da fonte, nem SKU que saiu do catálogo."""
+    if not servico.vendavel(preco_centavos):
+        log.error("Venda bloqueada: %s (preço %s, custo %s, no catálogo=%s)",
+                  servico.codigo, preco_centavos, servico.custo_centavos, servico.no_catalogo)
+        raise ValueError(MENSAGEM_INDISPONIVEL)
+
+
 def criar_pedido(usuario, servico, placa, cliente=None, dados=None):
     placa = normalizar_placa(placa)
+    garantir_vendavel(servico, servico.preco_centavos)
     with transaction.atomic():
         u = Usuario.objects.select_for_update().get(pk=usuario.pk)
         if u.saldo_centavos < servico.preco_centavos:
@@ -197,6 +209,9 @@ def aplicar_retorno(pedido_id, dados, enviado=False):
             pedido.cobrado_fonte = bool(dados.get("cobrado"))
         if isinstance(dados.get("valorCobradoCentavos"), int):
             pedido.custo_centavos = dados["valorCobradoCentavos"]
+            from .catalogo import registrar_cobranca
+
+            registrar_cobranca(pedido.servico_id, pedido.custo_centavos)
 
         if status in ("PENDENTE", "PROCESSANDO", ""):
             pedido.status = Pedido.Status.PROCESSANDO if status == "PROCESSANDO" else Pedido.Status.PENDENTE
@@ -275,6 +290,9 @@ def sincronizar_pedido(pedido, cliente=None, forcar=False):
         return pedido
     if not forcar and pedido.ultima_verificacao and timezone.now() - pedido.ultima_verificacao < timedelta(minutes=1):
         return pedido
+    if pedido.status == Pedido.Status.CANCELANDO:
+        from .cancelamentos import verificar
+        return verificar(pedido, cliente)
     if pedido.servico.fonte == pedido.servico.Fonte.COMUNICADO:
         return _sincronizar_comunicado(pedido)
     cliente = cliente or ClienteFonte()
@@ -349,6 +367,7 @@ def valor_a_pagar(usuario, servico):
 
 def iniciar_checkout_pedido(usuario, servico, placa, dados=None):
     placa = normalizar_placa(placa)
+    garantir_vendavel(servico, servico.preco_centavos)
     usuario = Usuario.objects.get(pk=usuario.pk)
     valor = valor_a_pagar(usuario, servico)
     if valor == 0:
@@ -615,7 +634,8 @@ def iniciar_checkout_publico(servico, placa, nome, email, telefone, dados=None):
 
     placa = normalizar_placa(placa)
     if not servico.publico_ativo or servico.preco_publico_centavos < 100:
-        raise ValueError("Serviço indisponível no momento.")
+        raise ValueError(MENSAGEM_INDISPONIVEL)
+    garantir_vendavel(servico, servico.preco_publico_centavos)
     cobranca = Cobranca.objects.create(
         tipo=Cobranca.Tipo.PUBLICO, valor_centavos=servico.preco_publico_centavos, servico=servico, placa=placa,
         comprador_nome=nome, comprador_email=email, comprador_telefone=telefone,

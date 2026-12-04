@@ -72,7 +72,8 @@ class ServicoSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Servico
-        fields = ["id", "codigo", "nome", "descricao", "preco_centavos", "assincrono", "formulario", "pagamento"]
+        fields = ["id", "codigo", "nome", "descricao", "preco_centavos", "assincrono", "formulario", "pagamento",
+                  "grupo", "uf"]
 
     def get_pagamento(self, s):
         from . import servicos
@@ -88,8 +89,22 @@ class ServicoAdminSerializer(serializers.ModelSerializer):
     class Meta:
         model = Servico
         fields = ["id", "codigo", "nome", "descricao", "preco_centavos", "assincrono", "ativo", "ordem",
-                  "preco_publico_centavos", "publico_ativo", "meio_pagamento", "aceita_pix_buscars"]
-        read_only_fields = ["codigo", "assincrono"]
+                  "preco_publico_centavos", "publico_ativo", "meio_pagamento", "aceita_pix_buscars",
+                  "custo_centavos", "preco_minimo_centavos", "custo_atualizado_em", "no_catalogo",
+                  "controla_custo", "aceita_placa", "grupo", "uf"]
+        read_only_fields = ["codigo", "assincrono", "custo_centavos", "custo_atualizado_em", "no_catalogo"]
+
+    preco_minimo_centavos = serializers.IntegerField(read_only=True, allow_null=True)
+    controla_custo = serializers.BooleanField(read_only=True)
+    aceita_placa = serializers.SerializerMethodField()
+
+    def get_aceita_placa(self, s):
+        from .catalogo import aceita_placa
+
+        return aceita_placa((s.catalogo_info or {}).get("campos"))
+
+    def validate_uf(self, uf):
+        return (uf or "").upper()[:2]
 
     def get_aceita_pix_buscars(self, s):
         return s.fonte != Servico.Fonte.COMUNICADO
@@ -104,6 +119,27 @@ class ServicoAdminSerializer(serializers.ModelSerializer):
         preco = d.get("preco_publico_centavos", getattr(self.instance, "preco_publico_centavos", 0))
         if ativo and preco < 100:
             raise serializers.ValidationError({"preco_publico_centavos": "Para ativar no site público, o preço mínimo é R$ 1,00."})
+
+        s = self.instance
+        if s is None or not s.controla_custo:
+            return d
+        ativo_painel = d.get("ativo", s.ativo)
+        if (ativo_painel or ativo) and not s.no_catalogo:
+            raise serializers.ValidationError({"ativo": "Este serviço saiu do catálogo da fonte e não pode ser ativado."})
+        if (ativo_painel or ativo) and not self.get_aceita_placa(s):
+            raise serializers.ValidationError({"ativo": "Esta consulta pede outro dado além da placa. O formulário dela ainda não existe."})
+        minimo = s.preco_minimo_centavos
+        if minimo is None:
+            return d
+        erros = {}
+        brl = lambda c: f"R$ {c / 100:.2f}".replace(".", ",")  # noqa: E731
+        texto = f"Abaixo do mínimo: custo {brl(s.custo_centavos)} + margem = {brl(minimo)}."
+        if ativo_painel and d.get("preco_centavos", s.preco_centavos) < minimo:
+            erros["preco_centavos"] = texto
+        if ativo and preco < minimo:
+            erros["preco_publico_centavos"] = texto
+        if erros:
+            raise serializers.ValidationError(erros)
         return d
 
 
@@ -114,12 +150,32 @@ class PedidoSerializer(serializers.ModelSerializer):
     resultado = serializers.SerializerMethodField()
     tem_documento = serializers.SerializerMethodField()
     codigo_seguranca = serializers.CharField(source="destaque", read_only=True)
+    pode_cancelar = serializers.SerializerMethodField()
+    cancelamento = serializers.SerializerMethodField()
 
     class Meta:
         model = Pedido
         fields = ["id", "servico", "servico_codigo", "placa", "status", "status_display", "valor_centavos",
                   "mensagem", "codigo_seguranca", "resultado", "tem_documento", "estornado",
-                  "criado_em", "atualizado_em"]
+                  "criado_em", "atualizado_em", "pode_cancelar", "cancelamento"]
+
+    def get_pode_cancelar(self, obj):
+        from .cancelamentos import pode_cancelar
+        request = self.context.get("request")
+        return bool(request and (request.user.is_staff or request.user.pk == obj.usuario_id) and pode_cancelar(obj))
+
+    def get_cancelamento(self, obj):
+        registros = list(obj.cancelamentos.all())
+        if not registros:
+            return None
+        c = registros[0]
+        dados = {"status": c.status, "mensagem": c.mensagem, "solicitado_em": c.criado_em,
+                 "confirmado_em": c.confirmado_em}
+        request = self.context.get("request")
+        if request and request.user.is_staff:
+            dados.update(motivo=c.motivo_nome, solicitante_id=c.solicitante_id,
+                         solicitante=c.solicitante.first_name or c.solicitante.username)
+        return dados
 
     def get_resultado(self, obj):
         from .documentos import sem_binarios
@@ -179,3 +235,13 @@ class MovimentacaoSerializer(serializers.ModelSerializer):
     class Meta:
         model = Movimentacao
         fields = ["id", "tipo", "tipo_display", "valor_centavos", "saldo_apos_centavos", "descricao", "criado_em"]
+
+
+class CancelarComunicadoSerializer(serializers.Serializer):
+    motivo_id = serializers.CharField(max_length=100)
+    confirmar = serializers.BooleanField()
+
+    def validate_confirmar(self, valor):
+        if not valor:
+            raise serializers.ValidationError("Confirme o cancelamento para continuar.")
+        return valor

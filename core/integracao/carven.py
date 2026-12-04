@@ -148,6 +148,19 @@ class ClienteComunicado:
     def transmitir(self, protocolo):
         return self._req("POST", f"/comunicacao-venda/transmitir/enviar/{quote(str(protocolo), safe='')}")
 
+    def motivos_cancelamento(self, protocolo):
+        dados = self._req("GET", f"/comunicacao-venda/motivos-cancelamento/{quote(str(protocolo), safe='')}")
+        motivos = dados.get("motivos")
+        if not isinstance(motivos, list):
+            raise ErroComunicado("Lista de motivos inválida", status_http=502)
+        return [{"id": str(m["id_motivo_cancelamento"]).strip(), "nome": str(m["nome"]).strip()[:255]}
+                for m in motivos if isinstance(m, dict) and m.get("id_motivo_cancelamento") is not None
+                and str(m["id_motivo_cancelamento"]).strip() and m.get("nome")]
+
+    def cancelar(self, protocolo, motivo_id):
+        return self._req("POST", f"/comunicacao-venda/transmitir/cancelar/{quote(str(protocolo), safe='')}",
+                         {"id_motivo_cancelamento": str(motivo_id)})
+
     def detalhes(self, protocolo):
         return self._req("GET", f"/comunicacao-venda/{quote(str(protocolo), safe='')}")
 

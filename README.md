@@ -265,8 +265,8 @@ transmitir e libera a próxima sincronização. Se não houver registro, a decis
 reenvio ou estorno exige conferência operacional; não limpe o indicador sem essa
 conferência. O indicador pode ser consultado no Django Admin.
 
-Os endpoints de alteração, cancelamento, certidão e RENAVE não fazem parte da
-contratação de um novo comunicado; não são expostos como ações de compra.
+Os endpoints de alteração, certidão e RENAVE não fazem parte da contratação de um
+novo comunicado. O cancelamento é uma ação separada, descrita abaixo.
 
 Validação local (banco de testes separado, sem chamadas reais à Carven):
 
@@ -310,3 +310,28 @@ A interpretação segue o Anexo V do manual 1.09: 1 cadastrada, 2 excluída, 3 b
 reconhecido prevalece sobre o número, para compatibilidade com a numeração divergente
 publicada no site. Bloqueio não conclui o pedido nem estorna automaticamente uma
 comunicação já inserida; mantém o protocolo e exige liberação, sem nova inserção.
+
+### Cancelamento do comunicado
+
+O cliente autenticado pode cancelar seus próprios comunicados; o gestor pode cancelar
+qualquer comunicado. Visitantes do site público solicitam atendimento pelo suporte.
+Na tela do pedido, “Cancelar comunicado” consulta os motivos permitidos pela fonte
+e exige seleção e confirmação explícita. O backend revalida o motivo antes do envio.
+
+- `GET /api/pedidos/{id}/cancelamento/motivos/`: motivos disponíveis para o protocolo.
+- `POST /api/pedidos/{id}/cancelamento/`: `{"motivo_id":"...","confirmar":true}`.
+
+HTTP 200/API017 da fonte significa enviado, não cancelado. O pedido fica em
+`CANCELANDO` até o GET confirmar “Cancelada” (código 6, manual 1.09). Em timeout,
+o sistema consulta o protocolo e nunca repete automaticamente o POST. Cliques
+repetidos retornam a mesma solicitação. Recusa definitiva preserva a situação anterior.
+
+A operação não altera o saldo nem gera estorno. O comprovante original fica
+indisponível ao cliente durante a verificação e após o cancelamento; o arquivo é
+preservado no armazenamento. O registro `CancelamentoComunicado` guarda autor,
+motivo, datas e resultado, disponível no Django Admin e nos detalhes para o gestor.
+O cron existente `sincronizar_pedidos` também verifica cancelamentos pendentes.
+
+A migration 0017 cria o histórico e adiciona as situações de cancelamento. Os testes
+de integração usam a fonte simulada; implementar/publicar esta função não autoriza
+cancelar um comunicado real como teste.

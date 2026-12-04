@@ -166,6 +166,9 @@ WEBHOOK_TOKEN_ROTA = env("WEBHOOK_TOKEN_ROTA", "troque-este-token")
 
 ESTORNAR_FALHAS = env("ESTORNAR_FALHAS", "1") == "1"
 
+# Lucro mínimo por consulta sobre o custo da fonte: o Admin não salva preço abaixo de custo + margem.
+MARGEM_MINIMA_CENTAVOS = int(env("MARGEM_MINIMA_CENTAVOS", "50"))
+
 # --- Programa de indicação ---
 BONUS_INDICACAO_CENTAVOS = int(env("BONUS_INDICACAO_CENTAVOS", "500"))
 # "primeira_recarga" = no 1º pagamento confirmado do indicado (recomendado) ou "cadastro"

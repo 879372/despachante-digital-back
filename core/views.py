@@ -14,11 +14,12 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 
-from . import servicos
+from . import catalogo, servicos
 from .integracao.cliente import ClienteFonte, ErroFonte, assinatura_valida, extrair_protocolo
 from .models import Cobranca, Movimentacao, Pedido, Servico, Usuario
 from .permissoes import EhAdmin
 from .serializers import (
+    CancelarComunicadoSerializer,
     MovimentacaoSerializer,
     NovoPedidoSerializer,
     PedidoAdminSerializer,
@@ -57,14 +58,16 @@ def eu(request):
 class ServicosView(generics.ListAPIView):
     serializer_class = ServicoSerializer
     pagination_class = None
-    queryset = Servico.objects.filter(ativo=True)
+
+    def get_queryset(self):
+        return [s for s in Servico.objects.filter(ativo=True) if s.vendavel(s.preco_centavos)]
 
 
 class PedidosView(generics.ListAPIView):
     serializer_class = PedidoSerializer
 
     def get_queryset(self):
-        qs = Pedido.objects.filter(usuario=self.request.user).select_related("servico")
+        qs = Pedido.objects.filter(usuario=self.request.user).select_related("servico").prefetch_related("cancelamentos__solicitante")
         if s := self.request.query_params.get("status"):
             qs = qs.filter(status=s)
         if p := self.request.query_params.get("placa"):
@@ -116,6 +119,8 @@ def pedido_documento(request, pk):
     if not pedido.documento:
         from .documentos import baixar_pdf_resultado
         return baixar_pdf_resultado(pedido)
+    if pedido.status in (Pedido.Status.CANCELANDO, Pedido.Status.CANCELADO):
+        raise Http404
     ext = pedido.documento.name.rsplit(".", 1)[-1]
     return _arquivo(pedido.documento, f"{pedido.servico.codigo.upper()}-{pedido.placa}.{ext}")
 
@@ -211,12 +216,24 @@ class AdminServicoDetalheView(generics.RetrieveUpdateAPIView):
     queryset = Servico.objects.all()
 
 
+@api_view(["POST"])
+@permission_classes([EhAdmin])
+def admin_sincronizar_catalogo(request):
+    try:
+        resumo = catalogo.sincronizar()
+    except ErroFonte as exc:
+        return Response({"detail": exc.mensagem_publica}, status=status.HTTP_502_BAD_GATEWAY)
+    except ValueError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+    return Response({**resumo, "servicos": ServicoAdminSerializer(Servico.objects.all(), many=True).data})
+
+
 class AdminPedidosView(generics.ListAPIView):
     serializer_class = PedidoAdminSerializer
     permission_classes = [EhAdmin]
 
     def get_queryset(self):
-        qs = Pedido.objects.select_related("servico", "usuario").prefetch_related("erros")
+        qs = Pedido.objects.select_related("servico", "usuario").prefetch_related("erros", "cancelamentos__solicitante")
         if s := self.request.query_params.get("status"):
             qs = qs.filter(status=s)
         if o := self.request.query_params.get("origem"):
@@ -289,3 +306,38 @@ def admin_pedido_reembolsado(request, pk):
     except ValueError as exc:
         return Response({"detail": str(exc)}, status=400)
     return Response(PedidoAdminSerializer(pedido).data)
+
+
+@api_view(["GET"])
+def pedido_motivos_cancelamento(request, pk):
+    from . import cancelamentos
+    from .integracao.carven import ErroComunicado
+    p = _pedido_do_usuario(request, pk)
+    try:
+        return Response({"motivos": cancelamentos.motivos(p)})
+    except ValueError as exc:
+        return Response({"detail": str(exc)}, status=400)
+    except ErroComunicado as exc:
+        cancelamentos._erro(p, exc)
+        return Response({"detail": "Não foi possível consultar os motivos de cancelamento. Tente novamente mais tarde."}, status=503)
+
+
+@api_view(["POST"])
+def pedido_cancelar(request, pk):
+    from . import cancelamentos
+    from .integracao.carven import ErroComunicado
+    from .models import CancelamentoComunicado
+    p = _pedido_do_usuario(request, pk)
+    ser = CancelarComunicadoSerializer(data=request.data)
+    ser.is_valid(raise_exception=True)
+    try:
+        p, c = cancelamentos.solicitar(p.pk, request.user, ser.validated_data["motivo_id"])
+    except ValueError as exc:
+        return Response({"detail": str(exc)}, status=400)
+    except ErroComunicado as exc:
+        cancelamentos._erro(p, exc)
+        return Response({"detail": "Não foi possível validar o cancelamento. Tente novamente mais tarde."}, status=503)
+    dados = PedidoSerializer(p, context={"request": request}).data
+    if c.status == CancelamentoComunicado.Status.RECUSADO:
+        return Response({"detail": c.mensagem, "pedido": dados}, status=502)
+    return Response(dados, status=202 if c.status == CancelamentoComunicado.Status.PENDENTE else 200)

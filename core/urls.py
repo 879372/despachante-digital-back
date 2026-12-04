@@ -30,6 +30,8 @@ urlpatterns = [
     path("pedidos/<uuid:pk>/", views.pedido_detalhe),
     path("pedidos/<uuid:pk>/atualizar/", views.pedido_atualizar),
     path("pedidos/<uuid:pk>/documento/", views.pedido_documento),
+    path("pedidos/<uuid:pk>/cancelamento/motivos/", views.pedido_motivos_cancelamento),
+    path("pedidos/<uuid:pk>/cancelamento/", views.pedido_cancelar),
     path("carteira/extrato/", views.ExtratoView.as_view()),
     path("admin/resumo/", views.admin_resumo),
     path("admin/usuarios/", views.AdminUsuariosView.as_view()),
@@ -37,6 +39,7 @@ urlpatterns = [
     path("admin/usuarios/<int:pk>/ajuste/", views.admin_ajuste_saldo),
     path("admin/servicos/", views.AdminServicosView.as_view()),
     path("admin/servicos/<int:pk>/", views.AdminServicoDetalheView.as_view()),
+    path("admin/servicos/sincronizar/", views.admin_sincronizar_catalogo),
     path("admin/pedidos/", views.AdminPedidosView.as_view()),
     path("admin/pedidos/<uuid:pk>/reembolsado/", views.admin_pedido_reembolsado),
     # site público (sem login)

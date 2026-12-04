@@ -103,12 +103,48 @@ class Servico(models.Model):
         help_text="Vazio = usa o meio padrão definido na Gestão",
     )
 
+    # Como aparece na tela de escolha: card próprio, dentro do card "CRLV-e" (por UF) ou do card "Consultas".
+    class Grupo(models.TextChoices):
+        PROPRIO = "", "Card próprio"
+        CRLV = "CRLV", "CRLV-e (por estado)"
+        CONSULTAS = "CONSULTAS", "Consultas"
+
+    grupo = models.CharField(max_length=10, choices=Grupo.choices, default="", blank=True)
+    uf = models.CharField(max_length=2, blank=True, default="", help_text="Estado, para o CRLV-e")
+
+    # Custo na fonte (preço do SKU para a nossa chave), vindo do catálogo. Nunca vai para o cliente.
+    custo_centavos = models.PositiveIntegerField(null=True, blank=True, help_text="Custo por consulta na fonte")
+    custo_atualizado_em = models.DateTimeField(null=True, blank=True)
+    no_catalogo = models.BooleanField(default=True, help_text="O SKU ainda existe no catálogo da fonte")
+    catalogo_info = models.JSONField(default=dict, blank=True, help_text="Dados do SKU no catálogo (campos, fallback)")
+
     class Meta:
         ordering = ["ordem", "nome"]
         verbose_name = "serviço"
 
     def __str__(self):
         return self.nome
+
+    @property
+    def controla_custo(self):
+        return self.fonte == self.Fonte.CONSULTA
+
+    @property
+    def preco_minimo_centavos(self):
+        """Menor preço de venda aceito: custo + margem mínima. None = custo ainda desconhecido."""
+        from django.conf import settings
+
+        if not self.controla_custo or self.custo_centavos is None:
+            return None
+        return self.custo_centavos + settings.MARGEM_MINIMA_CENTAVOS
+
+    def vendavel(self, preco_centavos):
+        """Pode ser vendido por este preço sem prejuízo?"""
+        if not self.controla_custo:
+            return True
+        if not self.no_catalogo:
+            return False
+        return self.custo_centavos is None or preco_centavos >= self.custo_centavos
 
 
 class Pedido(models.Model):
@@ -119,8 +155,10 @@ class Pedido(models.Model):
         SEM_RESULTADO = "SEM_RESULTADO", "Sem resultado"
         FALHA = "FALHA", "Falhou"
         ERRO = "ERRO", "Erro — requer atenção"
+        CANCELANDO = "CANCELANDO", "Cancelamento em verificação"
+        CANCELADO = "CANCELADO", "Cancelado"
 
-    ABERTOS = (Status.PENDENTE, Status.PROCESSANDO, Status.ERRO)
+    ABERTOS = (Status.PENDENTE, Status.PROCESSANDO, Status.ERRO, Status.CANCELANDO)
 
     class Origem(models.TextChoices):
         PAINEL = "PAINEL", "Painel"
@@ -172,6 +210,29 @@ class Pedido(models.Model):
     @property
     def aberto(self):
         return self.status in self.ABERTOS
+
+
+class CancelamentoComunicado(models.Model):
+    class Status(models.TextChoices):
+        PENDENTE = "PENDENTE", "Aguardando confirmação"
+        CONFIRMADO = "CONFIRMADO", "Cancelamento confirmado"
+        RECUSADO = "RECUSADO", "Não foi possível cancelar"
+
+    pedido = models.ForeignKey(Pedido, on_delete=models.PROTECT, related_name="cancelamentos")
+    solicitante = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    motivo_id = models.CharField(max_length=100)
+    motivo_nome = models.CharField(max_length=255)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDENTE)
+    mensagem = models.CharField(max_length=255, blank=True)
+    status_anterior = models.CharField(max_length=15)
+    mensagem_anterior = models.CharField(max_length=255, blank=True)
+    criado_em = models.DateTimeField(auto_now_add=True)
+    confirmado_em = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-criado_em", "-pk"]
+        verbose_name = "cancelamento de comunicado"
+        verbose_name_plural = "cancelamentos de comunicados"
 
 
 class ErroPedido(models.Model):

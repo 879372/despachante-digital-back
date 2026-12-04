@@ -41,6 +41,8 @@ def sem_binarios(valor):
 
 
 def tem_documento(pedido):
+    if pedido.status in ("CANCELANDO", "CANCELADO"):
+        return False
     return bool(pedido.documento or (pedido.status == "SUCESSO" and extrair_pdf(pedido.resultado)))
 
 

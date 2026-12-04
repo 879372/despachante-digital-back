@@ -64,8 +64,8 @@ def servicos_publicos(request):
     qs = Servico.objects.filter(publico_ativo=True, preco_publico_centavos__gte=100)
     return Response([
         {"codigo": s.codigo, "nome": s.nome, "descricao": s.descricao, "preco_centavos": s.preco_publico_centavos,
-         "assincrono": s.assincrono, "formulario": s.formulario}
-        for s in qs
+         "assincrono": s.assincrono, "formulario": s.formulario, "grupo": s.grupo, "uf": s.uf}
+        for s in qs if s.vendavel(s.preco_publico_centavos)
     ])
 
 
@@ -220,6 +220,8 @@ def pedido_atualizar(request, token):
 @publico("GET")
 def pedido_documento(request, token):
     p = _pedido(token)
+    if p.status in (Pedido.Status.CANCELANDO, Pedido.Status.CANCELADO):
+        raise Http404
     if not p.documento:
         from .documentos import baixar_pdf_resultado
         return baixar_pdf_resultado(p)
