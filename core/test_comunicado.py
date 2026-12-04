@@ -385,3 +385,17 @@ class CepComunicadoTeste(TestCase):
         req.return_value = mock.Mock(status_code=200)
         req.return_value.json.return_value = []
         self.assertEqual(APIClient().get("/api/cep/59000000/").status_code, 503)
+
+
+class DatasComunicadoTeste(TestCase):
+    def test_compra_antes_da_emissao_do_crv_passa_para_o_orgao_decidir(self):
+        dados = formulario()
+        dados.update(crv_data_emissao="2026-02-01", venda_data="2026-01-10")
+        s = ComunicadoVendaSerializer(data=dados)
+        self.assertTrue(s.is_valid(), s.errors)
+
+    def test_compra_no_dia_da_emissao_passa(self):
+        dados = formulario()
+        dados.update(crv_data_emissao="2026-01-10", venda_data="2026-01-10")
+        s = ComunicadoVendaSerializer(data=dados)
+        self.assertTrue(s.is_valid(), s.errors)

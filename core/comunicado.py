@@ -19,7 +19,7 @@ UFS = {"AC", "AL", "AP", "AM", "BA", "CE", "DF", "ES", "GO", "MA", "MT", "MS", "
 MAX_ARQUIVO = 5 * 1024 * 1024
 
 
-def _data(valor, campo, minimo=None):
+def _data(valor, campo):
     v = str(valor or "").strip()
     for fmt in ("%Y-%m-%d", "%d/%m/%Y"):
         try:
@@ -31,8 +31,6 @@ def _data(valor, campo, minimo=None):
         raise serializers.ValidationError({campo: "Data inválida. Use DD/MM/AAAA."})
     if d > date.today():
         raise serializers.ValidationError({campo: "A data não pode estar no futuro."})
-    if minimo and d < minimo:
-        raise serializers.ValidationError({campo: "Data muito antiga."})
     return d
 
 
@@ -155,7 +153,8 @@ class ComunicadoVendaSerializer(serializers.Serializer):
         if not d["ano_fabricacao"] <= d["ano_modelo"] <= ano + 1:
             raise serializers.ValidationError({"ano_modelo": "Ano do modelo inválido."})
         emissao = _data(d["crv_data_emissao"], "crv_data_emissao")
-        venda = _data(d["venda_data"], "venda_data", minimo=emissao)
+        # Venda anterior à emissão do CRV (ex.: 2ª via emitida depois) fica a cargo do órgão.
+        venda = _data(d["venda_data"], "venda_data")
         if d["vendedor"]["documento"] == d["comprador"]["documento"]:
             raise serializers.ValidationError({"comprador": "Comprador e vendedor não podem ser a mesma pessoa."})
         d["crv_data_emissao"] = emissao.strftime("%d/%m/%Y")
