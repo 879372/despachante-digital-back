@@ -15,7 +15,7 @@ from django.utils import timezone
 from django.utils.text import slugify
 
 from .integracao.cliente import ClienteFonte, ErroFonte, higienizar
-from .models import Servico
+from .models import Configuracao, Servico
 
 log = logging.getLogger("core.catalogo")
 
@@ -255,7 +255,7 @@ def sincronizar(cliente=None, criar_novos=True):
 
         if criar_novos:
             ordem = (Servico.objects.order_by("-ordem").values_list("ordem", flat=True).first() or 0) + 1
-            preco_inicial = lambda c: c + settings.MARGEM_MINIMA_CENTAVOS  # noqa: E731
+            preco_inicial = lambda c: c + Configuracao.margem_para(c)  # noqa: E731
             for item in itens:
                 if item["sku"] in conhecidos:
                     continue

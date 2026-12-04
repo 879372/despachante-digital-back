@@ -238,3 +238,62 @@ class NomeAmigavelTeste(TestCase):
         sincronizar(CatalogoFalso([item]))
         s.refresh_from_db()
         self.assertEqual(s.nome, "Leilão completo")
+
+
+@override_settings(MARGEM_MINIMA_CENTAVOS=50)
+class MargemConfiguravelTeste(TestCase):
+    def setUp(self):
+        from .models import Configuracao
+
+        Configuracao._cache_margem = None
+        self.admin = Usuario.objects.create_user("adm-margem", password="x", is_staff=True)
+        self.api = APIClient()
+        self.api.force_authenticate(self.admin)
+        self.crv = Servico.objects.get(codigo="codigo-seguranca")
+        Servico.objects.filter(pk=self.crv.pk).update(custo_centavos=1000)
+
+    def tearDown(self):
+        from .models import Configuracao
+
+        Configuracao._cache_margem = None
+
+    def minimo(self):
+        r = self.api.get("/api/admin/servicos/")
+        return next(s for s in r.data if s["codigo"] == "codigo-seguranca")["preco_minimo_centavos"]
+
+    def test_padrao_vem_do_ambiente(self):
+        r = self.api.get("/api/admin/config/")
+        self.assertEqual((r.data["margem_fixa_centavos"], r.data["margem_percentual"]), (50, 0.0))
+        self.assertEqual(self.minimo(), 1050)
+
+    def test_fixa_e_percentual_vale_o_maior(self):
+        r = self.api.patch("/api/admin/config/", {"margem_fixa_centavos": 200, "margem_percentual": "30"}, format="json")
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual(self.minimo(), 1300)  # 30% de R$ 10,00 > R$ 2,00
+        self.api.patch("/api/admin/config/", {"margem_percentual": "10"}, format="json")
+        self.assertEqual(self.minimo(), 1200)  # R$ 2,00 > 10%
+
+    def test_trava_usa_a_margem_configurada(self):
+        self.api.patch("/api/admin/config/", {"margem_fixa_centavos": 500}, format="json")
+        r = self.api.patch(f"/api/admin/servicos/{self.crv.pk}/", {"preco_centavos": 1400, "ativo": True}, format="json")
+        self.assertEqual(r.status_code, 400)
+        r = self.api.patch(f"/api/admin/servicos/{self.crv.pk}/", {"preco_centavos": 1500, "ativo": True}, format="json")
+        self.assertEqual(r.status_code, 200)
+
+    def test_recusa_valores_invalidos(self):
+        self.assertEqual(self.api.patch("/api/admin/config/", {"margem_fixa_centavos": -1}, format="json").status_code, 400)
+        self.assertEqual(self.api.patch("/api/admin/config/", {"margem_percentual": "abc"}, format="json").status_code, 400)
+        self.assertEqual(self.api.patch("/api/admin/config/", {"margem_percentual": 900}, format="json").status_code, 400)
+
+    def test_servico_novo_nasce_com_a_margem_configurada(self):
+        self.api.patch("/api/admin/config/", {"margem_fixa_centavos": 100, "margem_percentual": 50}, format="json")
+        from .models import Configuracao
+
+        Configuracao._cache_margem = None
+        sincronizar(CatalogoFalso([{"sku": "veicular-fipe-sf", "nome": "Fipe", "chave": "PLACA", "precoCentavos": 400}]))
+        self.assertEqual(Servico.objects.get(sku_fonte="veicular-fipe-sf").preco_centavos, 600)
+
+    def test_so_admin_altera(self):
+        api = APIClient()
+        api.force_authenticate(Usuario.objects.create_user("comum", password="x"))
+        self.assertEqual(api.patch("/api/admin/config/", {"margem_fixa_centavos": 0}, format="json").status_code, 403)

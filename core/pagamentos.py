@@ -2,6 +2,7 @@
 
 import json
 import logging
+from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
 from django.db.models import Q
@@ -177,13 +178,39 @@ def admin_config(request):
     """Meio das recargas e dos pagamentos de CRLV/código de segurança."""
     cfg = Configuracao.atual()
     if request.method == "PATCH":
-        meio = request.data.get("recarga_meio")
-        if meio not in MEIOS:
-            return Response({"recarga_meio": ["Escolha CHECKOUT ou FONTE."]}, status=400)
-        cfg.recarga_meio = meio
-        cfg.save(update_fields=["recarga_meio", "atualizado_em"])
-        log.info("Meio de recarga alterado para %s por %s", meio, request.user.pk)
+        campos = ["atualizado_em"]
+        if "recarga_meio" in request.data:
+            meio = request.data.get("recarga_meio")
+            if meio not in MEIOS:
+                return Response({"recarga_meio": ["Escolha CHECKOUT ou FONTE."]}, status=400)
+            cfg.recarga_meio = meio
+            campos.append("recarga_meio")
+            log.info("Meio de recarga alterado para %s por %s", meio, request.user.pk)
+        if "margem_fixa_centavos" in request.data:
+            try:
+                fixa = int(request.data["margem_fixa_centavos"])
+            except (TypeError, ValueError):
+                fixa = -1
+            if not 0 <= fixa <= 100000:
+                return Response({"margem_fixa_centavos": ["Informe um valor entre R$ 0,00 e R$ 1.000,00."]}, status=400)
+            cfg.margem_fixa_centavos = fixa
+            campos.append("margem_fixa_centavos")
+        if "margem_percentual" in request.data:
+            try:
+                pct = Decimal(str(request.data["margem_percentual"]).replace(",", ".")).quantize(Decimal("0.01"))
+            except (InvalidOperation, ValueError):
+                pct = Decimal(-1)
+            if not 0 <= pct <= 500:
+                return Response({"margem_percentual": ["Informe um percentual entre 0 e 500."]}, status=400)
+            cfg.margem_percentual = pct
+            campos.append("margem_percentual")
+        if len(campos) > 1:
+            cfg.save(update_fields=campos)
+            if "margem_fixa_centavos" in campos or "margem_percentual" in campos:
+                log.info("Margem alterada para R$ %s / %s%% por %s", cfg.margem_fixa_efetiva, cfg.margem_percentual, request.user.pk)
     return Response({
+        "margem_fixa_centavos": cfg.margem_fixa_efetiva,
+        "margem_percentual": float(cfg.margem_percentual),
         "recarga_meio": cfg.recarga_meio,
         "meios": [{"valor": m, "nome": n, "disponivel": servicos.meio_disponivel(m)} for m, n in Cobranca.Meio.choices],
     })

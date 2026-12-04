@@ -138,7 +138,7 @@ class Servico(models.Model):
 
         if not self.controla_custo or self.custo_centavos is None:
             return None
-        return self.custo_centavos + settings.MARGEM_MINIMA_CENTAVOS
+        return self.custo_centavos + Configuracao.margem_para(self.custo_centavos)
 
     def vendavel(self, preco_centavos):
         """Pode ser vendido por este preço sem prejuízo?"""
@@ -382,6 +382,10 @@ class Configuracao(models.Model):
         max_length=10, choices=Cobranca.Meio.choices, default=Cobranca.Meio.CHECKOUT,
         help_text="Por onde entram as recargas de saldo e os pagamentos de CRLV/código de segurança",
     )
+    # Lucro mínimo por consulta sobre o custo da fonte: vale o maior entre o fixo e o percentual.
+    margem_fixa_centavos = models.PositiveIntegerField(null=True, blank=True,
+                                                       help_text="Vazio = MARGEM_MINIMA_CENTAVOS do ambiente")
+    margem_percentual = models.DecimalField(max_digits=5, decimal_places=2, default=0)
     atualizado_em = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -394,3 +398,35 @@ class Configuracao(models.Model):
         if obj is None:
             obj, _ = cls.objects.get_or_create(pk=1, defaults={"recarga_meio": settings.RECARGA_MEIO_INICIAL})
         return obj
+
+    _cache_margem = None  # (fixa, percentual); limpo a cada requisição e ao salvar
+
+    @property
+    def margem_fixa_efetiva(self):
+        return settings.MARGEM_MINIMA_CENTAVOS if self.margem_fixa_centavos is None else self.margem_fixa_centavos
+
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        Configuracao._cache_margem = None
+
+    @classmethod
+    def margem_para(cls, custo_centavos):
+        """Lucro mínimo exigido para um custo. Lido 1x por requisição (listas com centenas de serviços)."""
+        import math
+
+        if cls._cache_margem is None:
+            cfg = cls.atual()
+            cls._cache_margem = (cfg.margem_fixa_efetiva, float(cfg.margem_percentual))
+        fixa, percentual = cls._cache_margem
+        return max(fixa, math.ceil(custo_centavos * percentual / 100))
+
+
+def _limpar_cache_margem(**kwargs):
+    Configuracao._cache_margem = None
+
+
+from django.core.signals import request_started  # noqa: E402
+from django.test.signals import setting_changed  # noqa: E402
+
+request_started.connect(_limpar_cache_margem, dispatch_uid="limpar_cache_margem")
+setting_changed.connect(_limpar_cache_margem, dispatch_uid="limpar_cache_margem_settings")
