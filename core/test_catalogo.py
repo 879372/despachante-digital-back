@@ -293,6 +293,19 @@ class MargemConfiguravelTeste(TestCase):
         sincronizar(CatalogoFalso([{"sku": "veicular-fipe-sf", "nome": "Fipe", "chave": "PLACA", "precoCentavos": 400}]))
         self.assertEqual(Servico.objects.get(sku_fonte="veicular-fipe-sf").preco_centavos, 600)
 
+    def test_aplicar_margem_so_sobe_os_abaixo(self):
+        Servico.objects.filter(pk=self.crv.pk).update(preco_centavos=1100, preco_publico_centavos=5000)
+        self.api.patch("/api/admin/config/", {"margem_fixa_centavos": 1000}, format="json")
+        r = self.api.post("/api/admin/servicos/aplicar-margem/")
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertIn(self.crv.nome, r.data["alterados"])
+        self.crv.refresh_from_db()
+        self.assertEqual((self.crv.preco_centavos, self.crv.preco_publico_centavos), (2000, 5000))
+        self.assertEqual(self.api.post("/api/admin/servicos/aplicar-margem/").data["alterados"], [])
+        comum = APIClient()
+        comum.force_authenticate(Usuario.objects.create_user("comum2", password="x"))
+        self.assertEqual(comum.post("/api/admin/servicos/aplicar-margem/").status_code, 403)
+
     def test_so_admin_altera(self):
         api = APIClient()
         api.force_authenticate(Usuario.objects.create_user("comum", password="x"))

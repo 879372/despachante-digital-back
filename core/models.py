@@ -21,6 +21,8 @@ class Usuario(AbstractUser):
         "self", null=True, blank=True, on_delete=models.SET_NULL, related_name="indicados"
     )
     bonus_indicacao_pago = models.BooleanField(default=False)
+    # Conta criada pela Gestão com senha temporária: no primeiro login troca a senha e completa o cadastro.
+    primeiro_acesso = models.BooleanField(default=False)
 
     class Meta:
         verbose_name = "usuário"

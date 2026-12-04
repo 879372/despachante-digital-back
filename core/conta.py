@@ -1,6 +1,7 @@
-"""Cadastro público, indicação e recuperação de senha."""
+"""Acesso criado pela Gestão, primeiro acesso, indicação e recuperação de senha."""
 
 import logging
+import secrets
 
 from django.conf import settings
 from django.contrib.auth.password_validation import validate_password
@@ -17,7 +18,7 @@ from rest_framework.throttling import SimpleRateThrottle
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from . import servicos
-from .emails import enviar_redefinicao_senha
+from .emails import enviar_acesso_criado, enviar_redefinicao_senha
 from .integracao import infinitepay
 from .models import Movimentacao, Usuario
 from .validacoes import documento_valido, so_digitos, telefone_valido
@@ -41,13 +42,79 @@ def _buscar_padrinho(codigo):
     return Usuario.objects.filter(codigo_indicacao__iexact=codigo, is_active=True).first()
 
 
-class CadastroSerializer(serializers.Serializer):
-    nome = serializers.CharField(max_length=150, min_length=3)
+def gerar_senha_temporaria(tamanho=12):
+    """Senha aleatória legível (sem 0/O, 1/l/I), com letras e números."""
+    letras = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ"
+    numeros = "23456789"
+    while True:
+        senha = "".join(secrets.choice(letras + numeros) for _ in range(tamanho))
+        if any(c in numeros for c in senha) and any(c in letras for c in senha):
+            return senha
+
+
+class NovoUsuarioSerializer(serializers.Serializer):
+    """Gestão cria o acesso só com o e-mail; o resto o cliente preenche no primeiro acesso."""
+
     email = serializers.EmailField(max_length=254)
+    nome = serializers.CharField(max_length=150, required=False, allow_blank=True)
+    codigo_indicacao = serializers.CharField(max_length=16, required=False, allow_blank=True)
+
+    def validate_email(self, v):
+        v = v.strip().lower()
+        if Usuario.objects.filter(email__iexact=v).exists() or Usuario.objects.filter(username__iexact=v).exists():
+            raise serializers.ValidationError("Este e-mail já está cadastrado.")
+        return v
+
+    def validate_nome(self, v):
+        return " ".join((v or "").split())
+
+    def validate_codigo_indicacao(self, v):
+        if not (v or "").strip():
+            return None
+        padrinho = _buscar_padrinho(v)
+        if not padrinho:
+            raise serializers.ValidationError("Código de indicação não encontrado.")
+        return padrinho
+
+
+def _enviar_acesso(usuario, senha):
+    try:
+        enviar_acesso_criado(usuario, senha)
+        return True
+    except Exception:  # noqa: BLE001 - a senha também aparece para o gestor
+        log.exception("Falha ao enviar o acesso do usuário %s por e-mail", usuario.pk)
+        return False
+
+
+def criar_acesso(dados, criado_por):
+    """Cria a conta com senha temporária. Retorna (usuario, senha, email_enviado)."""
+    senha = gerar_senha_temporaria()
+    with transaction.atomic():
+        usuario = Usuario(username=dados["email"], email=dados["email"], first_name=dados.get("nome") or "",
+                          indicado_por=dados.get("codigo_indicacao"), primeiro_acesso=True)
+        usuario.set_password(senha)
+        usuario.save()
+    log.info("Acesso %s criado pela Gestão (usuário %s)", usuario.pk, criado_por.pk)
+    if usuario.indicado_por_id and settings.BONUS_INDICACAO_GATILHO == "cadastro":
+        servicos.pagar_bonus_indicacao(usuario.pk)
+    return usuario, senha, _enviar_acesso(usuario, senha)
+
+
+def nova_senha_temporaria(usuario, criado_por):
+    """Gera outra senha temporária e volta a pedir a troca no próximo login."""
+    senha = gerar_senha_temporaria()
+    usuario.set_password(senha)
+    usuario.primeiro_acesso = True
+    usuario.save(update_fields=["password", "primeiro_acesso"])
+    log.info("Nova senha temporária para o usuário %s (por %s)", usuario.pk, criado_por.pk)
+    return senha, _enviar_acesso(usuario, senha)
+
+
+class PrimeiroAcessoSerializer(serializers.Serializer):
+    nome = serializers.CharField(max_length=150, min_length=3)
     documento = serializers.CharField(max_length=18)
     telefone = serializers.CharField(max_length=20)
     password = serializers.CharField(write_only=True, min_length=8, max_length=128)
-    codigo_indicacao = serializers.CharField(max_length=16, required=False, allow_blank=True)
     aceite = serializers.BooleanField()
 
     def validate_nome(self, v):
@@ -56,17 +123,11 @@ class CadastroSerializer(serializers.Serializer):
             raise serializers.ValidationError("Informe nome e sobrenome (ou a razão social).")
         return v
 
-    def validate_email(self, v):
-        v = v.strip().lower()
-        if Usuario.objects.filter(email__iexact=v).exists() or Usuario.objects.filter(username__iexact=v).exists():
-            raise serializers.ValidationError("Este e-mail já está cadastrado. Tente entrar ou recuperar a senha.")
-        return v
-
     def validate_documento(self, v):
         d = so_digitos(v)
         if not documento_valido(d):
             raise serializers.ValidationError("CPF ou CNPJ inválido.")
-        if Usuario.objects.filter(documento=d).exists():
+        if Usuario.objects.filter(documento=d).exclude(pk=self.context["usuario"].pk).exists():
             raise serializers.ValidationError("Este CPF/CNPJ já possui cadastro.")
         return d
 
@@ -75,69 +136,48 @@ class CadastroSerializer(serializers.Serializer):
             raise serializers.ValidationError("Telefone inválido. Use DDD + número, ex.: (84) 99999-1234.")
         return so_digitos(v)
 
-    def validate_codigo_indicacao(self, v):
-        if not v.strip():
-            return None
-        padrinho = _buscar_padrinho(v)
-        if not padrinho:
-            raise serializers.ValidationError("Código de indicação não encontrado.")
-        return padrinho
-
     def validate_aceite(self, v):
         if not v:
             raise serializers.ValidationError("É preciso aceitar os termos de uso.")
         return v
 
     def validate(self, dados):
-        usuario_tmp = Usuario(username=dados.get("email", ""), email=dados.get("email", ""), first_name=dados.get("nome", ""))
+        usuario = self.context["usuario"]
+        if usuario.check_password(dados["password"]):
+            raise serializers.ValidationError({"password": ["Crie uma senha diferente da temporária."]})
         try:
-            validate_password(dados["password"], usuario_tmp)
+            validate_password(dados["password"], usuario)
         except DjangoValidationError as exc:
             raise serializers.ValidationError({"password": list(exc.messages)}) from exc
-        padrinho = dados.get("codigo_indicacao")
-        if padrinho and padrinho.documento and padrinho.documento == dados.get("documento"):
-            raise serializers.ValidationError({"codigo_indicacao": "Você não pode usar o seu próprio código."})
         return dados
+
+
+@api_view(["POST"])
+def primeiro_acesso(request):
+    """Troca a senha temporária e completa o cadastro. Libera o resto do sistema."""
+    usuario = request.user
+    if not usuario.primeiro_acesso:
+        return Response({"detail": "Seu cadastro já está completo."}, status=status.HTTP_400_BAD_REQUEST)
+    ser = PrimeiroAcessoSerializer(data=request.data, context={"usuario": usuario})
+    ser.is_valid(raise_exception=True)
+    d = ser.validated_data
+    try:
+        with transaction.atomic():
+            usuario.first_name = d["nome"]
+            usuario.documento = d["documento"]
+            usuario.telefone = d["telefone"]
+            usuario.set_password(d["password"])
+            usuario.primeiro_acesso = False
+            usuario.save()
+    except IntegrityError:
+        return Response({"documento": ["Este CPF/CNPJ já possui cadastro."]}, status=status.HTTP_400_BAD_REQUEST)
+    # A troca de senha invalida tokens antigos só no próximo login; devolvemos tokens novos.
+    return Response(_tokens(usuario))
 
 
 def _tokens(usuario):
     refresh = RefreshToken.for_user(usuario)
     return {"access": str(refresh.access_token), "refresh": str(refresh)}
-
-
-@api_view(["POST"])
-@permission_classes([AllowAny])
-@throttle_classes([ThrottlePublico])
-def cadastro(request):
-    ser = CadastroSerializer(data=request.data)
-    ser.is_valid(raise_exception=True)
-    d = ser.validated_data
-    try:
-        with transaction.atomic():
-            usuario = Usuario(
-                username=d["email"], email=d["email"], first_name=d["nome"], documento=d["documento"],
-                telefone=d["telefone"], indicado_por=d.get("codigo_indicacao"),
-            )
-            usuario.set_password(d["password"])
-            usuario.save()
-    except IntegrityError:
-        return Response({"detail": "E-mail ou CPF/CNPJ já cadastrado."}, status=status.HTTP_400_BAD_REQUEST)
-
-    bonus = False
-    if usuario.indicado_por_id and settings.BONUS_INDICACAO_GATILHO == "cadastro":
-        bonus = servicos.pagar_bonus_indicacao(usuario.pk)
-    return Response({**_tokens(usuario), "bonus_creditado": bonus}, status=status.HTTP_201_CREATED)
-
-
-@api_view(["GET"])
-@permission_classes([AllowAny])
-@throttle_classes([ThrottlePublico])
-def validar_codigo(request, codigo):
-    padrinho = _buscar_padrinho(codigo)
-    if not padrinho:
-        return Response({"valido": False}, status=status.HTTP_404_NOT_FOUND)
-    primeiro_nome = (padrinho.first_name or "").split(" ")[0] or "um cliente"
-    return Response({"valido": True, "indicador": primeiro_nome, "codigo": padrinho.codigo_indicacao})
 
 
 @api_view(["GET"])

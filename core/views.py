@@ -14,7 +14,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 
-from . import catalogo, servicos
+from . import catalogo, conta, servicos
 from .integracao.cliente import ClienteFonte, ErroFonte, assinatura_valida, extrair_protocolo
 from .models import Cobranca, Movimentacao, Pedido, Servico, Usuario
 from .permissoes import EhAdmin
@@ -173,11 +173,29 @@ class AdminUsuariosView(generics.ListCreateAPIView):
     serializer_class = UsuarioAdminSerializer
     permission_classes = [EhAdmin]
 
+    def create(self, request, *args, **kwargs):
+        """Cria o acesso só com o e-mail: senha temporária mostrada uma vez e enviada por e-mail."""
+        ser = conta.NovoUsuarioSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        usuario, senha, enviado = conta.criar_acesso(ser.validated_data, request.user)
+        return Response({**UsuarioAdminSerializer(usuario).data, "senha_temporaria": senha, "email_enviado": enviado},
+                        status=status.HTTP_201_CREATED)
+
     def get_queryset(self):
         qs = Usuario.objects.order_by("username")
         if b := self.request.query_params.get("busca"):
             qs = qs.filter(Q(username__icontains=b) | Q(first_name__icontains=b) | Q(documento__icontains=b))
         return qs
+
+
+@api_view(["POST"])
+@permission_classes([EhAdmin])
+def admin_nova_senha(request, pk):
+    usuario = get_object_or_404(Usuario, pk=pk)
+    if usuario.is_staff and usuario.pk != request.user.pk and not request.user.is_superuser:
+        return Response({"detail": "Só um superusuário gera senha para outro gestor."}, status=status.HTTP_403_FORBIDDEN)
+    senha, enviado = conta.nova_senha_temporaria(usuario, request.user)
+    return Response({"senha_temporaria": senha, "email_enviado": enviado})
 
 
 class AdminUsuarioDetalheView(generics.RetrieveUpdateAPIView):
@@ -232,6 +250,13 @@ def admin_sincronizar_catalogo(request):
     except ValueError as exc:
         return Response({"detail": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
     return Response({**resumo, "servicos": ServicoAdminSerializer(Servico.objects.all(), many=True).data})
+
+
+@api_view(["POST"])
+@permission_classes([EhAdmin])
+def admin_aplicar_margem(request):
+    alterados = catalogo.aplicar_margem()
+    return Response({"alterados": alterados, "servicos": ServicoAdminSerializer(Servico.objects.all(), many=True).data})
 
 
 class AdminPedidosView(generics.ListAPIView):

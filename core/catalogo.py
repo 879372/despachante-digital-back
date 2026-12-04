@@ -282,6 +282,27 @@ def sincronizar(cliente=None, criar_novos=True):
     return resumo
 
 
+def aplicar_margem():
+    """Sobe para custo + margem atual os preços (painel e site) que ficaram abaixo dela.
+
+    Só aumenta: preço acima do mínimo fica como está. Devolve os nomes alterados.
+    """
+    Configuracao._cache_margem = None
+    alterados = []
+    with transaction.atomic():
+        for s in Servico.objects.select_for_update().filter(fonte=Servico.Fonte.CONSULTA, custo_centavos__isnull=False):
+            minimo = s.preco_minimo_centavos
+            campos = [c for c in ("preco_centavos", "preco_publico_centavos") if getattr(s, c) < minimo]
+            if campos:
+                for c in campos:
+                    setattr(s, c, minimo)
+                s.save(update_fields=campos)
+                alterados.append(s.nome)
+    if alterados:
+        log.info("Margem aplicada: %d serviço(s) reajustado(s)", len(alterados))
+    return alterados
+
+
 def registrar_cobranca(servico_id, valor_cobrado):
     """Se a fonte cobrou mais do que o custo conhecido, o custo sobe na hora (protege as próximas vendas)."""
     if not isinstance(valor_cobrado, int) or valor_cobrado <= 0:

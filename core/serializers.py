@@ -7,8 +7,8 @@ class UsuarioSerializer(serializers.ModelSerializer):
     class Meta:
         model = Usuario
         fields = ["id", "username", "first_name", "last_name", "email", "telefone", "documento",
-                  "saldo_centavos", "is_staff", "codigo_indicacao"]
-        read_only_fields = ["saldo_centavos", "is_staff", "codigo_indicacao", "documento", "username"]
+                  "saldo_centavos", "is_staff", "codigo_indicacao", "primeiro_acesso"]
+        read_only_fields = ["saldo_centavos", "is_staff", "codigo_indicacao", "documento", "username", "primeiro_acesso"]
 
 
 class UsuarioAdminSerializer(serializers.ModelSerializer):
@@ -17,8 +17,9 @@ class UsuarioAdminSerializer(serializers.ModelSerializer):
     class Meta:
         model = Usuario
         fields = ["id", "username", "first_name", "email", "telefone", "documento", "saldo_centavos",
-                  "is_staff", "is_active", "password", "date_joined", "codigo_indicacao", "indicado_por_nome"]
-        read_only_fields = ["saldo_centavos", "date_joined", "codigo_indicacao"]
+                  "is_staff", "is_active", "password", "date_joined", "codigo_indicacao", "indicado_por_nome",
+                  "primeiro_acesso"]
+        read_only_fields = ["saldo_centavos", "date_joined", "codigo_indicacao", "primeiro_acesso"]
 
     indicado_por_nome = serializers.CharField(source="indicado_por.first_name", read_only=True, default=None)
 

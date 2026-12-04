@@ -230,53 +230,112 @@ class ValidacoesTeste(TestCase):
         self.assertFalse(telefone_valido("8499999"))
 
 
-class CadastroTeste(TestCase):
+@override_settings(FRONTEND_URL="http://app.teste")
+class AcessoPelaGestaoTeste(TestCase):
     def setUp(self):
         cache.clear()
         self.padrinho = Usuario.objects.create_user("joao", email="joao@x.com", password="x-senha-123",
                                                     first_name="João Lima", documento="52998224725")
+        self.gestor = Usuario.objects.create_user("gestor", email="gestor@x.com", password="x", is_staff=True)
+        self.admin = APIClient()
+        self.admin.force_authenticate(self.gestor)
+
+    def criar(self, **extra):
+        return self.admin.post("/api/admin/usuarios/", {"email": "Maria@Exemplo.com", **extra}, format="json")
+
+    def entrar(self, senha, email="maria@exemplo.com"):
+        r = self.client.post("/api/auth/token/", {"username": email, "password": senha}, content_type="application/json")
+        api = APIClient()
+        if r.status_code == 200:
+            api.credentials(HTTP_AUTHORIZATION=f"Bearer {r.json()['access']}")
+        return r.status_code, api
 
     def test_codigo_gerado(self):
         self.assertTrue(self.padrinho.codigo_indicacao.startswith("JOAO"))
 
-    def test_cadastro_ok_e_login_por_email(self):
+    def test_cadastro_publico_removido(self):
         r = self.client.post("/api/auth/cadastro/", dados_cadastro(), content_type="application/json")
-        self.assertEqual(r.status_code, 201, r.content)
-        self.assertIn("access", r.json())
-        u = Usuario.objects.get(email="maria@exemplo.com")
-        self.assertEqual(u.documento, "11144477735")
-        self.assertEqual(u.telefone, "84999991234")
-        r = self.client.post("/api/auth/token/", {"username": "MARIA@exemplo.com", "password": "Senha-forte-2026"},
-                             content_type="application/json")
-        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.status_code, 404)
+        self.assertEqual(self.client.get("/api/auth/indicacao/JOAO1/").status_code, 404)
 
-    def test_validacoes(self):
-        r = self.client.post("/api/auth/cadastro/", dados_cadastro(documento="123.456.789-00", telefone="12",
-                             nome="Maria", password="123", aceite=False), content_type="application/json")
+    def test_gestor_cria_com_senha_aleatoria_e_email(self):
+        from django.core import mail
+
+        r = self.criar()
+        self.assertEqual(r.status_code, 201, r.content)
+        senha = r.json()["senha_temporaria"]
+        self.assertGreaterEqual(len(senha), 12)
+        self.assertTrue(r.json()["email_enviado"])
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn(senha, mail.outbox[0].body)
+        self.assertEqual(mail.outbox[0].to, ["maria@exemplo.com"])
+        u = Usuario.objects.get(email="maria@exemplo.com")
+        self.assertTrue(u.primeiro_acesso)
+        self.assertFalse(u.is_staff)
+        self.assertNotEqual(senha, self.criar(email="b@x.com").json()["senha_temporaria"])
+
+    def test_email_duplicado_e_so_gestor_cria(self):
+        self.assertIn("email", self.criar(email="JOAO@x.com").json())
+        comum = APIClient()
+        comum.force_authenticate(self.padrinho)
+        self.assertEqual(comum.post("/api/admin/usuarios/", {"email": "z@x.com"}, format="json").status_code, 403)
+
+    def test_primeiro_acesso_bloqueia_ate_completar(self):
+        senha = self.criar().json()["senha_temporaria"]
+        codigo, api = self.entrar(senha)
+        self.assertEqual(codigo, 200)
+        self.assertTrue(api.get("/api/eu/").json()["primeiro_acesso"])
+        self.assertEqual(api.get("/api/pedidos/").status_code, 403)
+        self.assertEqual(api.get("/api/servicos/").status_code, 403)
+
+        r = api.post("/api/auth/primeiro-acesso/", dados_cadastro(password=senha), format="json")
+        self.assertIn("password", r.json())  # não pode repetir a temporária
+        r = api.post("/api/auth/primeiro-acesso/", dados_cadastro(documento="123", nome="Maria", aceite=False), format="json")
         self.assertEqual(r.status_code, 400)
-        for campo in ("documento", "telefone", "nome", "aceite"):
+        for campo in ("documento", "nome", "aceite"):
             self.assertIn(campo, r.json())
 
-    def test_duplicados(self):
-        r = self.client.post("/api/auth/cadastro/", dados_cadastro(email="JOAO@x.com", documento=CPF_A),
-                             content_type="application/json")
-        self.assertIn("email", r.json())
+        r = api.post("/api/auth/primeiro-acesso/", dados_cadastro(), format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        u = Usuario.objects.get(email="maria@exemplo.com")
+        self.assertFalse(u.primeiro_acesso)
+        self.assertEqual((u.first_name, u.documento, u.telefone), ("Maria Souza", "11144477735", "84999991234"))
+        self.assertEqual(self.entrar(senha)[0], 401)
+        codigo, api = self.entrar("Senha-forte-2026")
+        self.assertEqual(api.get("/api/pedidos/").status_code, 200)
+        self.assertEqual(api.post("/api/auth/primeiro-acesso/", dados_cadastro(), format="json").status_code, 400)
+
+    def test_documento_duplicado_no_primeiro_acesso(self):
+        senha = self.criar().json()["senha_temporaria"]
+        _, api = self.entrar(senha)
+        r = api.post("/api/auth/primeiro-acesso/", dados_cadastro(documento=CPF_A), format="json")
         self.assertIn("documento", r.json())
 
-    def test_codigo_invalido(self):
-        r = self.client.post("/api/auth/cadastro/", dados_cadastro(codigo_indicacao="NAOEXISTE"), content_type="application/json")
-        self.assertIn("codigo_indicacao", r.json())
+    def test_nova_senha_volta_a_pedir_troca(self):
+        senha = self.criar().json()["senha_temporaria"]
+        _, api = self.entrar(senha)
+        api.post("/api/auth/primeiro-acesso/", dados_cadastro(), format="json")
+        u = Usuario.objects.get(email="maria@exemplo.com")
+        r = self.admin.post(f"/api/admin/usuarios/{u.pk}/nova-senha/")
+        nova = r.json()["senha_temporaria"]
+        codigo, api = self.entrar(nova)
+        self.assertEqual(codigo, 200)
+        self.assertTrue(api.get("/api/eu/").json()["primeiro_acesso"])
+        self.assertEqual(self.entrar("Senha-forte-2026")[0], 401)
 
-    def test_validar_codigo_publico(self):
-        r = self.client.get(f"/api/auth/indicacao/{self.padrinho.codigo_indicacao.lower()}/")
-        self.assertEqual(r.json(), {"valido": True, "indicador": "João", "codigo": self.padrinho.codigo_indicacao})
-        self.assertEqual(self.client.get("/api/auth/indicacao/XYZ/").status_code, 404)
+    def test_gestor_em_primeiro_acesso_nao_usa_a_gestao(self):
+        self.gestor.primeiro_acesso = True
+        self.gestor.save()
+        self.assertEqual(self.criar().status_code, 403)
+
+    def test_codigo_invalido(self):
+        self.assertIn("codigo_indicacao", self.criar(codigo_indicacao="NAOEXISTE").json())
 
     @override_settings(BONUS_INDICACAO_GATILHO="primeira_recarga", BONUS_INDICACAO_CENTAVOS=500)
     def test_bonus_na_primeira_recarga_uma_unica_vez(self):
-        self.client.post("/api/auth/cadastro/", dados_cadastro(codigo_indicacao=self.padrinho.codigo_indicacao),
-                         content_type="application/json")
+        self.criar(codigo_indicacao=self.padrinho.codigo_indicacao.lower())
         maria = Usuario.objects.get(email="maria@exemplo.com")
+        self.assertEqual(maria.indicado_por, self.padrinho)
         self.assertEqual(maria.saldo_centavos, 0)
         from .models import Cobranca
         for _ in range(2):
@@ -289,9 +348,7 @@ class CadastroTeste(TestCase):
 
     @override_settings(BONUS_INDICACAO_GATILHO="cadastro", BONUS_INDICACAO_CENTAVOS=500)
     def test_bonus_no_cadastro(self):
-        r = self.client.post("/api/auth/cadastro/", dados_cadastro(codigo_indicacao=self.padrinho.codigo_indicacao),
-                             content_type="application/json")
-        self.assertTrue(r.json()["bonus_creditado"])
+        self.criar(codigo_indicacao=self.padrinho.codigo_indicacao)
         self.padrinho.refresh_from_db()
         self.assertEqual(self.padrinho.saldo_centavos, 500)
         self.assertEqual(Usuario.objects.get(email="maria@exemplo.com").saldo_centavos, 500)
@@ -301,10 +358,6 @@ class CadastroTeste(TestCase):
         self.assertEqual(dados["total_indicados"], 1)
         self.assertEqual(dados["total_recebido_centavos"], 500)
         self.assertNotIn("email", json.dumps(dados))
-
-    def test_limite_publico(self):
-        codigos = [self.client.get("/api/auth/indicacao/XYZ/").status_code for _ in range(12)]
-        self.assertIn(429, codigos)
 
 
 @override_settings(FRONTEND_URL="http://app.teste", SUPORTE_EMAIL="suporte@teste.com")

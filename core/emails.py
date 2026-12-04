@@ -124,3 +124,39 @@ def enviar_links_por_placa(email, pedidos):
                                  from_email=settings.DEFAULT_FROM_EMAIL, to=[email])
     msg.attach_alternative(html, "text/html")
     msg.send()
+
+
+def enviar_acesso_criado(usuario, senha):
+    """Envia o acesso criado pela Gestão. A senha é temporária: o sistema pede a troca no primeiro login."""
+    link = f"{settings.FRONTEND_URL}/entrar"
+    suporte = settings.SUPORTE_EMAIL
+    texto = (
+        "Olá!\n\n"
+        f"Sua conta no {settings.NOME_SISTEMA} foi criada.\n\n"
+        f"E-mail: {usuario.email}\nSenha temporária: {senha}\n\n"
+        f"Entre em {link}. No primeiro acesso você cria a sua senha e completa o cadastro.\n"
+        + (f"\nDúvidas? Fale com a gente: {suporte}\n" if suporte else "")
+    )
+    rodape = "Esta senha só vale até o primeiro acesso. Se você não esperava este e-mail, ignore-o."
+    if suporte:
+        rodape += f' Dúvidas? <a href="mailto:{escape(suporte)}" style="color:#1d44d8">{escape(suporte)}</a>'
+    html = _html(
+        "Sua conta foi criada",
+        "Olá!",
+        [f"Sua conta no {escape(settings.NOME_SISTEMA)} está pronta. Use os dados abaixo para entrar:",
+         f"E-mail: <strong>{escape(usuario.email)}</strong><br>Senha temporária: "
+         f'<strong style="font-family:monospace;font-size:17px;letter-spacing:1px">{escape(senha)}</strong>',
+         "No primeiro acesso você cria a sua própria senha e completa o cadastro."],
+        "Entrar agora",
+        link,
+        rodape,
+    )
+    msg = EmailMultiAlternatives(
+        subject=f"Seu acesso · {settings.NOME_SISTEMA}",
+        body=texto,
+        from_email=settings.DEFAULT_FROM_EMAIL,
+        to=[usuario.email],
+        reply_to=[suporte] if suporte else None,
+    )
+    msg.attach_alternative(html, "text/html")
+    msg.send()
