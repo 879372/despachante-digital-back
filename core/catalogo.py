@@ -115,7 +115,7 @@ def ler_catalogo(dados):
             "custo_centavos": custo,
             "campos": _campos(item),
             # Dado principal que a consulta recebe (PLACA, CPF, CHASSI...) e campos extras obrigatórios.
-            "chave": str(item.get("chave") or "").upper(),
+            "chave": str(item.get("chaveTipo") or item.get("chave") or "").strip().upper(),
             "extras": [str(e) for e in extras] if isinstance(extras, list) else [],
             "familia": str(item.get("familia") or ""),
             "fallback": fallback.get("status") if isinstance(fallback, dict) else fallback,

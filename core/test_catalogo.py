@@ -39,6 +39,25 @@ class LeituraCatalogoTeste(TestCase):
         self.assertEqual(classificar("veicular-crlv-sp-sf"), (Servico.Grupo.CRLV, "SP"))
         self.assertEqual(classificar("veicular-debitos"), (Servico.Grupo.CONSULTAS, ""))
 
+    def test_tipo_de_entrada_do_catalogo_real_impede_ativacao_por_placa(self):
+        from .catalogo import aceita_placa
+
+        sincronizar(CatalogoFalso([
+            {"sku": "veicular-agregados-chassi", "chaveTipo": "CHASSI", "precoCentavos": 27},
+            {"sku": "veicular-debitos-mg", "chaveTipo": "PLACA", "camposExtras": ["renavam"], "precoCentavos": 100},
+            {"sku": "veicular-crlv-sp", "chaveTipo": "PLACA", "precoCentavos": 1150},
+        ]))
+        chassi = Servico.objects.get(sku_fonte="veicular-agregados-chassi")
+        self.assertEqual(chassi.catalogo_info["chave"], "CHASSI")
+        self.assertFalse(aceita_placa(chassi.catalogo_info))
+        self.assertFalse(aceita_placa(Servico.objects.get(sku_fonte="veicular-debitos-mg").catalogo_info))
+        self.assertTrue(aceita_placa(Servico.objects.get(sku_fonte="veicular-crlv-sp").catalogo_info))
+        api = APIClient()
+        api.force_authenticate(Usuario.objects.create_user("gestor-catalogo", is_staff=True))
+        resposta = api.patch(f"/api/admin/servicos/{chassi.pk}/", {"ativo": True}, format="json")
+        self.assertEqual(resposta.status_code, 400)
+        self.assertIn("ativo", resposta.data)
+
 
 @override_settings(MARGEM_MINIMA_CENTAVOS=50)
 class SincronizacaoTeste(TestCase):
