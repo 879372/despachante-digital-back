@@ -221,7 +221,7 @@ Após o deploy, valide o bucket com `python manage.py testar_storage` dentro do 
 
 ## Comunicado de venda
 
-Implementado no painel e no site público, usando a API Carven v1.08:
+Implementado no painel e no site público, usando o manual Carven 1.09:
 <https://www.carven.com.br/docs/api>. O navegador envia o formulário em `dados` junto
 com `servico` e `placa`; a API valida antes de debitar saldo ou gerar checkout.
 O catálogo identifica o formulário com `formulario: COMUNICADO_VENDA`.
@@ -229,8 +229,8 @@ O catálogo identifica o formulário com `formulario: COMUNICADO_VENDA`.
 Para disponibilizar:
 
 1. Configure `CARVEN_API_URL`, `CARVEN_CLIENT_ID` e `CARVEN_CLIENT_SECRET` no backend.
-   Para homologação use `https://homologacao.carven.com.br/api` e as credenciais de
-   teste publicadas na documentação. Nunca coloque credenciais no frontend.
+   Para homologação, solicite ao suporte as chaves próprias da empresa e confirme a URL
+   (`https://hml.carven.com.br/api` foi autenticada com sucesso em 04/12/2026). Nunca coloque credenciais no frontend.
 2. Aplique as migrations revisadas (`python manage.py migrate`). A migration 0012
    cria `comunicado-venda` desativado, com preço zero; a 0013 registra envios incertos.
 3. Defina os preços e ative os canais desejados em Gestão → Serviços e preços.
@@ -295,3 +295,18 @@ O portal autenticado oferece suporte pelo botão **Suporte** no menu e no cabeç
 móvel, pela bolha de chat e por **Falar sobre este pedido** na tela do pedido.
 A equipe responde em **Atendimento**, disponível para administradores. Os testes
 cobrem envio/resposta, não lidas, anexos e isolamento entre clientes.
+
+### Validação real de homologação em 04/12/2026
+
+Simulação no navegador com usuário, saldo e banco temporários: login e formulário
+funcionaram. O cadastro na Carven retornou HTTP 200 / API006 e protocolo
+`1226.0480.0924.0003`: comprador do exemplo oficial com limite atingido. O GET
+confirmou `situacao: {codigo: 3, nome: "Bloqueada"}`. Transmissão e comprovante não
+foram validados; dependem da liberação do protocolo ou de massa de testes fornecida
+pela Carven. Nenhum saldo ou pedido de produção foi usado.
+
+A interpretação segue o Anexo V do manual 1.09: 1 cadastrada, 2 excluída, 3 bloqueada,
+4 não desbloqueada, 5 comunicada, 6 cancelada, 7 erro, 8 certidão. Um nome de situação
+reconhecido prevalece sobre o número, para compatibilidade com a numeração divergente
+publicada no site. Bloqueio não conclui o pedido nem estorna automaticamente uma
+comunicação já inserida; mantém o protocolo e exige liberação, sem nova inserção.

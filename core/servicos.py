@@ -678,6 +678,14 @@ def _url_notificacao_comunicado(pedido):
     return f"{cfg['WEBHOOK_BASE'].rstrip('/')}/api/comunicado/retorno/{cfg['WEBHOOK_TOKEN']}/{pedido.pk}/"
 
 
+def _marcar_comunicado_bloqueado(pedido):
+    motivo = "A integração bloqueou a comunicação por limite do comprador; exige liberação do suporte."
+    ErroPedido.objects.get_or_create(pedido=pedido, etapa="liberação", status_http=200, motivo=motivo)
+    Pedido.objects.filter(pk=pedido.pk).update(
+        status=Pedido.Status.ERRO, ultima_verificacao=timezone.now(),
+        mensagem="Comunicação bloqueada por limite do comprador. Entre em contato com o suporte para solicitar a liberação.")
+
+
 @transaction.atomic
 def _enviar_comunicado(pedido, cliente=None):
     """Insere (se ainda não tem protocolo) e transmite. Pode ser chamado de novo com segurança."""
@@ -701,9 +709,7 @@ def _enviar_comunicado(pedido, cliente=None):
             protocolo, bloqueada = cli.inserir(payload)
             Pedido.objects.filter(pk=pedido.pk).update(protocolo_fonte=protocolo[:80])
             if bloqueada:
-                Pedido.objects.filter(pk=pedido.pk).update(
-                    status=Pedido.Status.PROCESSANDO, ultima_verificacao=timezone.now(),
-                    mensagem="Comunicação registrada e aguardando liberação do órgão.")
+                _marcar_comunicado_bloqueado(pedido)
                 return
             pedido.protocolo_fonte = protocolo
         etapa = "transmissão"
@@ -781,8 +787,11 @@ def _verificar_comunicado(pedido_id, cli, transmitir_se_cadastrada=False):
         _enviar_comunicado(pedido, cli)
         pedido.refresh_from_db()
         return pedido
-    mensagem = ("Comunicação registrada e aguardando liberação do órgão." if codigo == carven.BLOQUEADA
-                else "Comunicação enviada ao órgão. Aguardando confirmação.")
+    if codigo == carven.BLOQUEADA:
+        _marcar_comunicado_bloqueado(pedido)
+        pedido.refresh_from_db()
+        return pedido
+    mensagem = "Comunicação enviada ao órgão. Aguardando confirmação."
     Pedido.objects.filter(pk=pedido.pk).update(ultima_verificacao=timezone.now(), status=Pedido.Status.PROCESSANDO,
                                                mensagem=mensagem)
     pedido.refresh_from_db()

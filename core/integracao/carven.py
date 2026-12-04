@@ -8,6 +8,7 @@ mensagens públicas e dados higienizados.
 import hashlib
 import logging
 import re
+import unicodedata
 from urllib.parse import quote
 
 import requests
@@ -19,11 +20,12 @@ log = logging.getLogger("core.integracao")
 USER_AGENT = "DespachanteDigital/1.0"
 CHAVE_TOKEN = "carven:token"
 
-# situacao.codigo
-CADASTRADA, COMUNICADA, CERTIDAO, CANCELADA, ERRO, EXCLUIDA, BLOQUEADA, NAO_DESBLOQUEADA = 1, 2, 3, 4, 5, 6, 7, 8
+# Manual 1.09, Anexo V; confirmado na homologação (3 = Bloqueada).
+CADASTRADA, EXCLUIDA, BLOQUEADA, NAO_DESBLOQUEADA, COMUNICADA, CANCELADA, ERRO, CERTIDAO = range(1, 9)
 SITUACOES = {
-    1: "Cadastrada", 2: "Comunicada", 3: "Certidão gerada", 4: "Cancelada",
-    5: "Comunicação com erro", 6: "Excluída sem enviar", 7: "Bloqueada", 8: "Não desbloqueada",
+    CADASTRADA: "Cadastrada", EXCLUIDA: "Excluída sem enviar", BLOQUEADA: "Bloqueada",
+    NAO_DESBLOQUEADA: "Não desbloqueada", COMUNICADA: "Comunicada", CANCELADA: "Cancelada",
+    ERRO: "Comunicação com erro", CERTIDAO: "Certidão gerada",
 }
 
 MENSAGENS = {
@@ -161,9 +163,11 @@ def situacao(dados):
         codigo = int(s.get("codigo"))
     except (TypeError, ValueError):
         codigo = 0
-    # Em homologação, a Carven também retorna código 3 para "Bloqueada".
-    if str(s.get("nome") or "").strip().casefold() == "bloqueada":
-        codigo = BLOQUEADA
+    # A referência online publica outra numeração. Quando houver nome reconhecido,
+    # ele prevalece; o fallback numérico segue o manual fornecido pela Carven.
+    normalizar = lambda v: " ".join(unicodedata.normalize("NFKD", str(v)).encode("ascii", "ignore").decode().casefold().split())
+    por_nome = {normalizar(nome): cod for cod, nome in SITUACOES.items()}
+    codigo = por_nome.get(normalizar(s.get("nome") or ""), codigo)
     erro = dados.get("ultimo_erro") or s.get("ultimo_erro") or {}
     erro = erro if isinstance(erro, dict) else {}
     descricao = erro.get("descricacao") or erro.get("descricao") or ""

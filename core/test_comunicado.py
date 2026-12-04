@@ -37,7 +37,7 @@ class ComunicadoFluxoTeste(TestCase):
         self.servico.save()
         self.fonte = mock.Mock()
         self.fonte.inserir.return_value = ("PROTO-1", False)
-        self.fonte.detalhes.return_value = {"situacao": {"codigo": 2}}
+        self.fonte.detalhes.return_value = {"situacao": {"codigo": 5}}
         self.fonte.comprovante.return_value = b"%PDF-1.4 teste"
         self.patch = mock.patch("core.integracao.carven.ClienteComunicado", return_value=self.fonte)
         self.patch.start()
@@ -101,16 +101,31 @@ class ComunicadoFluxoTeste(TestCase):
         self.fonte.transmitir.assert_not_called()
         self.fonte.detalhes.return_value = {"situacao": {"codigo": 3, "nome": "Bloqueada"}}
         servicos.sincronizar_pedido(Pedido.objects.get(), forcar=True)
-        self.assertEqual(Pedido.objects.get().status, "PROCESSANDO")
+        self.assertEqual(Pedido.objects.get().status, "ERRO")
+        self.assertIn("limite do comprador", Pedido.objects.get().mensagem)
+        self.assertEqual(Pedido.objects.get().erros.count(), 1)
+        self.assertFalse(Pedido.objects.get().estornado)
         self.fonte.transmitir.assert_not_called()
         self.fonte.comprovante.assert_not_called()
         with mock.patch("core.servicos._verificar_comunicado", wraps=servicos._verificar_comunicado):
             # Após transmissão, consulta final indica sucesso.
-            self.fonte.detalhes.side_effect = [{"situacao": {"codigo": 1}}, {"situacao": {"codigo": 2}}]
+            self.fonte.detalhes.side_effect = [{"situacao": {"codigo": 1}}, {"situacao": {"codigo": 5}}]
             servicos.sincronizar_pedido(Pedido.objects.get(), forcar=True)
         self.assertEqual(self.fonte.inserir.call_count, 1)
         self.fonte.transmitir.assert_called_once_with("PROTO-1")
         self.assertEqual(Pedido.objects.get().status, "SUCESSO")
+
+    def test_excluida_codigo_2_nao_e_confundida_com_sucesso(self):
+        self.fonte.detalhes.return_value = {"situacao": {"codigo": 2}}
+        r = self.pedir()
+        self.assertEqual(r.data["status"], "FALHA")
+        self.assertTrue(Pedido.objects.get().estornado)
+        self.fonte.comprovante.assert_not_called()
+
+    def test_certidao_codigo_8_entrega_pdf(self):
+        self.fonte.detalhes.return_value = {"situacao": {"codigo": 8}}
+        self.assertEqual(self.pedir().data["status"], "SUCESSO")
+        self.fonte.comprovante.assert_called_once_with("PROTO-1")
 
     def test_timeout_insercao_nao_repete_nem_estorna(self):
         self.fonte.inserir.side_effect = ErroComunicado("timeout", rede=True)
@@ -188,7 +203,7 @@ class ComunicadoFluxoTeste(TestCase):
         p = Pedido.objects.get()
         self.assertFalse(p.estornado)
         self.fonte.detalhes.side_effect = None
-        self.fonte.detalhes.return_value = {"situacao": {"codigo": 2}}
+        self.fonte.detalhes.return_value = {"situacao": {"codigo": 5}}
         self.fonte.comprovante.side_effect = ErroComunicado("indisponível", status_http=503)
         servicos.sincronizar_pedido(p, forcar=True)
         p.refresh_from_db()
@@ -238,7 +253,7 @@ class ComunicadoFluxoTeste(TestCase):
         p = Pedido.objects.get()
         self.assertEqual(self.api.post(f"/api/comunicado/retorno/errado/{p.pk}/", {}, format="json").status_code, 404)
         Pedido.objects.filter(pk=p.pk).update(ultima_verificacao=None)
-        self.fonte.detalhes.return_value = {"situacao": {"codigo": 2}}
+        self.fonte.detalhes.return_value = {"situacao": {"codigo": 5}}
         with self.captureOnCommitCallbacks(execute=True):
             r = self.api.post(f"/api/comunicado/retorno/token-teste/{p.pk}/", {"situacao": {"codigo": 5}}, format="json")
         self.assertEqual(r.status_code, 200)
@@ -292,12 +307,22 @@ class ClienteComunicadoTeste(SimpleTestCase):
         r.json.return_value = dados if dados is not None else {"status": "sucesso"}
         return r
 
+    def test_situacoes_manual_109_e_nomes_da_referencia_online(self):
+        from .integracao import carven
+        self.assertEqual(carven.COMUNICADA, 5)
+        self.assertEqual(carven.BLOQUEADA, 3)
+        self.assertEqual(carven.EXCLUIDA, 2)
+        self.assertEqual(carven.CERTIDAO, 8)
+        self.assertEqual(situacao({"situacao": {"codigo": 3, "nome": "Bloqueada"}})[0], carven.BLOQUEADA)
+        self.assertEqual(situacao({"situacao": {"codigo": 2, "nome": "Comunicada"}})[0], carven.COMUNICADA)
+        self.assertEqual(situacao({"situacao": {"codigo": 3, "nome": "Certidão Gerada"}})[0], carven.CERTIDAO)
+
     @mock.patch("core.integracao.carven.requests.post")
     @mock.patch("core.integracao.carven.requests.request")
     def test_401_renova_token_uma_vez(self, req, login):
         login.side_effect = [self.resposta(dados={"access_token": "a"}), self.resposta(dados={"access_token": "b"})]
-        req.side_effect = [self.resposta(401), self.resposta(dados={"situacao": {"codigo": 2}})]
-        self.assertEqual(ClienteComunicado().detalhes("P")["situacao"]["codigo"], 2)
+        req.side_effect = [self.resposta(401), self.resposta(dados={"situacao": {"codigo": 5}})]
+        self.assertEqual(ClienteComunicado().detalhes("P")["situacao"]["codigo"], 5)
         self.assertEqual(login.call_count, 2)
         self.assertEqual(req.call_args.kwargs["headers"]["Authorization"], "Bearer b")
 
