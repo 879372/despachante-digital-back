@@ -155,3 +155,67 @@ class VendaAbaixoDoCustoTeste(TestCase):
             self.api.post("/api/pedidos/", {"servico": "codigo-seguranca", "placa": "ABC1D23"}, format="json")
         self.crv.refresh_from_db()
         self.assertEqual(self.crv.custo_centavos, 450)
+
+
+class EntradaEExemploTeste(TestCase):
+    def test_aceita_placa_pela_chave_e_extras(self):
+        from .catalogo import aceita_placa
+
+        self.assertTrue(aceita_placa({"chave": "PLACA", "extras": []}))
+        self.assertFalse(aceita_placa({"chave": "PLACA", "extras": ["renavam"]}))
+        self.assertFalse(aceita_placa({"chave": "CPF"}))
+        self.assertTrue(aceita_placa({}))
+
+    def test_consulta_que_pede_renavam_nao_e_vendida(self):
+        sincronizar(CatalogoFalso([
+            {"codigo": "veicular-debitos-mg-sf", "nome": "Débitos", "chave": "PLACA", "camposExtras": ["renavam"],
+             "precoCentavos": 200},
+        ]))
+        s = Servico.objects.get(sku_fonte="veicular-debitos-mg-sf")
+        self.assertEqual(s.descricao, "IPVA, licenciamento e multas em aberto no Detran.")
+        Servico.objects.filter(pk=s.pk).update(ativo=True, preco_centavos=900)
+        s.refresh_from_db()
+        self.assertFalse(s.vendavel(900))
+
+    def test_extrai_exemplo_sem_pistas_da_fonte(self):
+        from .catalogo import extrair_exemplo
+
+        resp = {"success": True, "data": {"resultado": {"familia": "VEICULAR", "encontrado": True, "dados": {
+            "marca": "FIAT", "anoFabricacao": 2019, "restricoes": [], "provedor": "X", "proprietario": {"nome": "J*** S***"},
+        }}}}
+        linhas = extrair_exemplo(resp)
+        self.assertIn({"campo": "Marca", "valor": "FIAT"}, linhas)
+        self.assertIn({"campo": "Ano fabricação", "valor": "2019"}, linhas)
+        self.assertIn({"campo": "Proprietário · Nome", "valor": "J*** S***"}, linhas)
+        self.assertNotIn("Provedor", str(linhas))
+
+    def test_sincronizar_busca_exemplo_das_consultas_ativas(self):
+        class ComExemplo(CatalogoFalso):
+            def exemplo(self, sku):
+                return {"resultado": {"dados": {"marca": "VW"}}}
+
+        crv = Servico.objects.get(codigo="codigo-seguranca")
+        r = sincronizar(ComExemplo(CATALOGO), criar_novos=False)
+        crv.refresh_from_db()
+        self.assertEqual(r["exemplos"], 2)
+        self.assertEqual(crv.exemplo, [{"campo": "Marca", "valor": "VW"}])
+
+
+class NomeAmigavelTeste(TestCase):
+    def test_limpa_jargao(self):
+        from .catalogo import nome_amigavel
+
+        self.assertEqual(nome_amigavel("Leilão Input Placa"), "Leilão")
+        self.assertEqual(nome_amigavel("Veicular Simples (Input Placa)"), "Veicular Simples")
+        self.assertEqual(nome_amigavel("Fipe Input Placa"), "FIPE")
+        self.assertEqual(nome_amigavel("Renajud"), "Renajud")
+
+    def test_renomeia_so_se_admin_nao_mexeu(self):
+        item = {"codigo": "veicular-leilao-base-3-sf", "nome": "Leilão Input Placa", "chave": "PLACA", "precoCentavos": 900}
+        sincronizar(CatalogoFalso([item]))
+        s = Servico.objects.get(sku_fonte=item["codigo"])
+        self.assertEqual(s.nome, "Leilão")
+        Servico.objects.filter(pk=s.pk).update(nome="Leilão completo")
+        sincronizar(CatalogoFalso([item]))
+        s.refresh_from_db()
+        self.assertEqual(s.nome, "Leilão completo")

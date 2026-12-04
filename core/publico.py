@@ -64,7 +64,8 @@ def servicos_publicos(request):
     qs = Servico.objects.filter(publico_ativo=True, preco_publico_centavos__gte=100)
     return Response([
         {"codigo": s.codigo, "nome": s.nome, "descricao": s.descricao, "preco_centavos": s.preco_publico_centavos,
-         "assincrono": s.assincrono, "formulario": s.formulario, "grupo": s.grupo, "uf": s.uf}
+         "assincrono": s.assincrono, "formulario": s.formulario, "grupo": s.grupo, "uf": s.uf,
+         "exemplo": s.exemplo}
         for s in qs if s.vendavel(s.preco_publico_centavos)
     ])
 

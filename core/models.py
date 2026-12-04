@@ -117,6 +117,8 @@ class Servico(models.Model):
     custo_atualizado_em = models.DateTimeField(null=True, blank=True)
     no_catalogo = models.BooleanField(default=True, help_text="O SKU ainda existe no catálogo da fonte")
     catalogo_info = models.JSONField(default=dict, blank=True, help_text="Dados do SKU no catálogo (campos, fallback)")
+    # Exemplo mascarado do que a consulta devolve: [{"campo": "Marca", "valor": "FIAT"}, ...]
+    exemplo = models.JSONField(default=list, blank=True)
 
     class Meta:
         ordering = ["ordem", "nome"]
@@ -143,6 +145,10 @@ class Servico(models.Model):
         if not self.controla_custo:
             return True
         if not self.no_catalogo:
+            return False
+        from .catalogo import aceita_placa
+
+        if not aceita_placa(self.catalogo_info or {}):
             return False
         return self.custo_centavos is None or preco_centavos >= self.custo_centavos
 

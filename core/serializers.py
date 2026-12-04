@@ -73,7 +73,7 @@ class ServicoSerializer(serializers.ModelSerializer):
     class Meta:
         model = Servico
         fields = ["id", "codigo", "nome", "descricao", "preco_centavos", "assincrono", "formulario", "pagamento",
-                  "grupo", "uf"]
+                  "grupo", "uf", "exemplo"]
 
     def get_pagamento(self, s):
         from . import servicos
@@ -91,8 +91,8 @@ class ServicoAdminSerializer(serializers.ModelSerializer):
         fields = ["id", "codigo", "nome", "descricao", "preco_centavos", "assincrono", "ativo", "ordem",
                   "preco_publico_centavos", "publico_ativo", "meio_pagamento", "aceita_pix_buscars",
                   "custo_centavos", "preco_minimo_centavos", "custo_atualizado_em", "no_catalogo",
-                  "controla_custo", "aceita_placa", "grupo", "uf"]
-        read_only_fields = ["codigo", "assincrono", "custo_centavos", "custo_atualizado_em", "no_catalogo"]
+                  "controla_custo", "aceita_placa", "grupo", "uf", "exemplo"]
+        read_only_fields = ["codigo", "assincrono", "custo_centavos", "custo_atualizado_em", "no_catalogo", "exemplo"]
 
     preco_minimo_centavos = serializers.IntegerField(read_only=True, allow_null=True)
     controla_custo = serializers.BooleanField(read_only=True)
@@ -101,7 +101,7 @@ class ServicoAdminSerializer(serializers.ModelSerializer):
     def get_aceita_placa(self, s):
         from .catalogo import aceita_placa
 
-        return aceita_placa((s.catalogo_info or {}).get("campos"))
+        return aceita_placa(s.catalogo_info or {})
 
     def validate_uf(self, uf):
         return (uf or "").upper()[:2]

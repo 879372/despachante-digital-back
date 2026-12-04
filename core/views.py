@@ -215,6 +215,12 @@ class AdminServicoDetalheView(generics.RetrieveUpdateAPIView):
     permission_classes = [EhAdmin]
     queryset = Servico.objects.all()
 
+    def perform_update(self, serializer):
+        s = serializer.save()
+        # Ao colocar uma consulta à venda, já traz o exemplo de retorno para o card.
+        if s.controla_custo and (s.ativo or s.publico_ativo) and not s.exemplo:
+            catalogo.carregar_exemplo(s, catalogo.ClienteFonte(timeout=8))
+
 
 @api_view(["POST"])
 @permission_classes([EhAdmin])

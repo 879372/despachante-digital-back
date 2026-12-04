@@ -136,6 +136,10 @@ class ClienteFonte:
     def catalogo(self):
         return self._requisicao("GET", "/v1/catalogo", tentativas=1)[1]
 
+    def exemplo(self, sku):
+        """Exemplo mascarado de resposta do SKU (não consulta e não cobra)."""
+        return self._requisicao("GET", f"/docs/exemplos?sku={quote(sku, safe='')}", tentativas=1)[1]
+
 
 # --- Webhook ---------------------------------------------------------------
 
